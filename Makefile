@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtl9617c-pon-control
 PKG_VERSION:=0.11.0
-PKG_RELEASE:=7
+PKG_RELEASE:=8
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -69,6 +69,7 @@ define Package/rtl9617c-pon-control/install
 	$(INSTALL_BIN) ./files/etc/init.d/pon-leds $(1)/etc/init.d/pon-leds
 	$(INSTALL_BIN) ./files/usr/share/rtl9617c/rename-netdevs.uc $(1)/usr/share/rtl9617c/rename-netdevs.uc
 	$(INSTALL_BIN) ./files/etc/uci-defaults/89-rtl9617c-lan-ports $(1)/etc/uci-defaults/89-rtl9617c-lan-ports
+	$(INSTALL_BIN) ./files/etc/uci-defaults/95-rtl9617c-pon-board $(1)/etc/uci-defaults/95-rtl9617c-pon-board
 endef
 
 $(eval $(call BuildPackage,rtl9617c-pon-control))

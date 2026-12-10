@@ -1,0 +1,38 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Board-specific PON defaults.
+#
+# /etc/config/pon ships with PT1500 (10G-EPON) values because that is the
+# board this package was originally written for.  TYFCA1 is a plain GPON ONT
+# with a GN25L95 2.5G BOSA: measured on the unit, the line runs gpon fine
+# ("gpon SerDes: 320 profile writes", "GPON O1 -> O3") while epon-d10g never
+# leaves O1.
+#
+# pon-defaults.c already carries a tianyi,tyfca1 board_profile for the
+# identity fields, but a UCI option takes precedence over the profile and the
+# shipped config sets equipment_id='PT1500', so the profile alone never wins.
+# Rewrite only values that are still exactly at the shipped default, so an
+# operator's explicit choice is never lost on upgrade.
+
+board=$(cat /tmp/sysinfo/board_name 2>/dev/null)
+
+case "$board" in
+tianyi,tyfca1*)
+	changed=0
+
+	if [ "$(uci -q get pon.pon.mode)" = "epon-d10g" ]; then
+		uci -q set pon.pon.mode='gpon'
+		changed=1
+	fi
+
+	if [ "$(uci -q get pon.pon.equipment_id)" = "PT1500" ]; then
+		uci -q set pon.pon.equipment_id='TYFCA1'
+		changed=1
+	fi
+
+	[ "$changed" = 1 ] && uci -q commit pon
+	;;
+esac
+
+exit 0
