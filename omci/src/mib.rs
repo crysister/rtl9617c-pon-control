@@ -244,7 +244,44 @@ struct UploadRecord {
     values: Vec<u8>,
 }
 
+/// Set PON_OMCID_DEBUG=1 to log provisioning derivation decisions and dump the MIB.
+pub fn debug_enabled() -> bool {
+    std::env::var("PON_OMCID_DEBUG").map(|v| v == "1").unwrap_or(false)
+}
+
+pub fn debug_log(message: &str) {
+    if debug_enabled() {
+        eprintln!("pon-omcid: {message}");
+    }
+}
+
 impl Mib {
+    /// Dump the full simulated MIB to /tmp/pon-mib-dump.txt for offline analysis.
+    /// Only writes when PON_OMCID_DEBUG=1; never fails the caller.
+    pub fn dump_debug(&self) {
+        if !debug_enabled() {
+            return;
+        }
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "# pon-omcid MIB dump ({} entities)", self.entities.len());
+        for (&(class, id), entity) in &self.entities {
+            let _ = writeln!(out, "class {class} entity {id:#06x}");
+            for (index, attr) in &entity.attributes {
+                let hex: String = attr.value.iter().map(|b| format!("{b:02x}")).collect();
+                let _ = writeln!(out, "  attr {index}: {hex}");
+                if !attr.table_rows.is_empty() {
+                    for (key, row) in &attr.table_rows {
+                        let kh: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                        let rh: String = row.iter().map(|b| format!("{b:02x}")).collect();
+                        let _ = writeln!(out, "    row[{kh}]: {rh}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::write("/tmp/pon-mib-dump.txt", out);
+    }
+
     pub fn from_identity(identity: &IdentityConfig) -> Self {
         let onu_serial: [u8; 8] = identity
             .onu_g_serial()
@@ -490,17 +527,48 @@ impl Mib {
         }
 
         match request.action {
-            ACTION_CREATE => self.handle_create(request),
-            ACTION_DELETE => self.handle_delete(request),
+            ACTION_CREATE => {
+                let response = self.handle_create(request);
+                if response.result() == Some(RESULT_SUCCESS) {
+                    self.dump_debug();
+                }
+                response
+            }
+            ACTION_DELETE => {
+                let response = self.handle_delete(request);
+                if response.result() == Some(RESULT_SUCCESS) {
+                    self.dump_debug();
+                }
+                response
+            }
             ACTION_GET | ACTION_GET_CURRENT_DATA => self.handle_get(request),
             ACTION_GET_ALL_ALARMS => self.handle_get_all_alarms(request),
             ACTION_GET_ALL_ALARMS_NEXT => self.handle_get_all_alarms_next(request),
             ACTION_GET_NEXT => self.handle_get_next(request),
-            ACTION_SET => self.handle_set(request),
-            ACTION_SET_TABLE => self.handle_set_table(request),
+            ACTION_SET => {
+                let response = self.handle_set(request);
+                if response.result() == Some(RESULT_SUCCESS) {
+                    self.dump_debug();
+                }
+                response
+            }
+            ACTION_SET_TABLE => {
+                let response = self.handle_set_table(request);
+                if response.result() == Some(RESULT_SUCCESS) {
+                    self.dump_debug();
+                }
+                response
+            }
             ACTION_MIB_UPLOAD => self.handle_mib_upload(request),
             ACTION_MIB_UPLOAD_NEXT => self.handle_mib_upload_next(request),
-            ACTION_MIB_RESET => self.handle_mib_reset(request),
+            ACTION_MIB_RESET => {
+                let response = self.handle_mib_reset(request);
+                if response.result() == Some(RESULT_SUCCESS) {
+                    debug_log("MIB reset: rebuilt simulated MIB");
+                    self.dump_debug();
+                }
+                response
+            }
             ACTION_SYNCHRONIZE_TIME => self.handle_synchronize_time(request),
             _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
         }
@@ -1668,6 +1736,7 @@ impl Mib {
          * Class 281 activates its downstream GEM at creation time. Existing bridge
          * paths preserve concrete VIDs; DATA_PATH_VLAN_ANY represents GEM-wide delivery.
          */
+        let multicast_candidates = multicast_by_iwtp.len();
         for path in multicast_by_iwtp.into_values() {
             if !bridged_multicast.contains(&path.gem_id) && !snapshot
                 .data_paths
@@ -1721,6 +1790,21 @@ impl Mib {
             )
         });
         snapshot.data_paths.dedup();
+        debug_log(&format!(
+            "provisioning: tconts={} (unassigned-alloc {}) gem_ctps={} iwtps={} unicast_candidates={} multicast={} data_paths={} vlan_rules={}",
+            snapshot.configured_tconts,
+            tcont_alloc.values().filter(|&&a| a == 0xffff).count(),
+            gem_id_by_entity.len(),
+            snapshot.gem_interworking_tps,
+            unicast_by_entity.len(),
+            multicast_candidates,
+            snapshot.data_paths.len(),
+            snapshot.vlan_rules,
+        ));
+        // The OLT may provision in pull mode (MIB Upload only, no Create/Set),
+        // so dump_debug() would never fire from mutation handlers alone.
+        // Also dump here: provisioning derivation runs on every MIB sync.
+        self.dump_debug();
         /*
          * A VLAN Tagging Filter gains its role from the associated MAC bridge port.
          * The resolved GEM or Class 281 reference classifies unicast and multicast VLANs.
