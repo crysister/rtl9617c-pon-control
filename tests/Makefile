@@ -13,7 +13,8 @@ check:
 	set -e; \
 	$(CC) $(CFLAGS_COMMON) $(SANITIZERS) oam-auth.c ../src/pon-oam.c -o "$$tmpdir/oam-auth"; \
 	"$$tmpdir/oam-auth"; \
-	$(CC) $(CFLAGS_COMMON) $(SANITIZERS) oam-capabilities.c ../src/pon-oam.c ../src/pon-backend.c -o "$$tmpdir/oam-capabilities"; \
+	$(CC) $(CFLAGS_COMMON) $(SANITIZERS) oam-capabilities.c ../src/pon-oam.c ../src/pon-backend.c \
+		-Wl,--wrap=if_nametoindex -Wl,--wrap=ioctl -o "$$tmpdir/oam-capabilities"; \
 	"$$tmpdir/oam-capabilities"; \
 	$(CC) $(CFLAGS_COMMON) $(SANITIZERS) oam-flags.c ../src/pon-oam.c -o "$$tmpdir/oam-flags"; \
 	"$$tmpdir/oam-flags"; \

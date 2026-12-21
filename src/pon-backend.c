@@ -42,15 +42,28 @@ static bool port_object_index(const struct pon_oam_request *request, unsigned in
 	return false;
 }
 
+static unsigned int lan_port_count(void)
+{
+	unsigned int count = 0, i;
+	char name[IFNAMSIZ];
+
+	for (i = 0; i < PON_BACKEND_VLAN_PORTS; i++) {
+		snprintf(name, sizeof(name), "lan%u", i + 1);
+		if (if_nametoindex(name))
+			count = i + 1;
+	}
+	return count ? count : PON_BACKEND_VLAN_PORTS;
+}
+
 static int port_number(const struct pon_oam_request *request)
 {
-	unsigned int port;
+	unsigned int nports = lan_port_count(), port;
 
 	if (!port_object_index(request, &port))
 		return -EINVAL;
 	/* CTC numbers jacks left-to-right; native lan1..4 run right-to-left.
 	 * NI hardware numbering is handled by the driver, not these netdev IDs. */
-	return port >= 1 && port <= PON_BACKEND_VLAN_PORTS ? PON_BACKEND_VLAN_PORTS - (int)port : -EINVAL;
+	return port >= 1 && port <= nports ? (int)nports - (int)port : -EINVAL;
 }
 
 static int port_ioctl(unsigned int port, unsigned long operation, struct ifreq *request)
@@ -197,7 +210,7 @@ static int transceiver_get(struct pon_backend *backend, uint8_t *value)
 
 static int capabilities_get(struct pon_backend *backend, uint16_t leaf, uint8_t *value)
 {
-	unsigned int port, gigabit = 0, fast = 0;
+	unsigned int found = 0, port, gigabit = 0, fast = 0;
 	uint64_t gigabit_mask = 0, fast_mask = 0;
 	int ret;
 
@@ -227,12 +240,15 @@ static int capabilities_get(struct pon_backend *backend, uint16_t leaf, uint8_t 
 		value[2] = (uint8_t)llids;
 		return 3;
 	}
-	for (port = 0; port < 4; port++) {
+	for (port = 0; port < PON_BACKEND_VLAN_PORTS; port++) {
 		struct ethtool_cmd settings = {.cmd = ETHTOOL_GSET};
 
 		ret = port_ethtool(port, &settings);
+		if (ret == -ENODEV)
+			continue;
 		if (ret)
 			return ret;
+		found++;
 		if (settings.supported & (SUPPORTED_1000baseT_Full | SUPPORTED_1000baseT_Half)) {
 			gigabit++;
 			gigabit_mask |= UINT64_C(1) << port;
@@ -241,6 +257,8 @@ static int capabilities_get(struct pon_backend *backend, uint16_t leaf, uint8_t 
 			fast_mask |= UINT64_C(1) << port;
 		}
 	}
+	if (!found)
+		return -ENODEV;
 	if (leaf == 4) {
 		memset(value, 0, 26);
 		value[0] = (gigabit ? 1 : 0) | (fast ? 2 : 0);

@@ -1,14 +1,69 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* CTC ONU Capabilities-3 (0xC7/0x000C) regression test. */
+/* CTC capabilities and per-port mapping regression tests. */
 #include <assert.h>
+#include <errno.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
+#include <net/if.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include "pon-backend.h"
 #include "pon-oam.h"
 
 bool pon_oam_debug;
+
+static unsigned int mock_ports;
+static bool mock_force_enodev;
+static char mock_last_interface[IFNAMSIZ];
+
+unsigned int __real_if_nametoindex(const char *name);
+int __real_ioctl(int fd, unsigned long operation, ...);
+
+unsigned int __wrap_if_nametoindex(const char *name)
+{
+	unsigned int port;
+
+	if (!mock_ports)
+		return __real_if_nametoindex(name);
+	if (sscanf(name, "lan%u", &port) == 1 && port >= 1 && port <= PON_BACKEND_VLAN_PORTS)
+		return port <= mock_ports ? port : 0;
+	return 0;
+}
+
+int __wrap_ioctl(int fd, unsigned long operation, ...)
+{
+	struct ifreq *request;
+	va_list arguments;
+	unsigned int port;
+
+	va_start(arguments, operation);
+	request = va_arg(arguments, struct ifreq *);
+	va_end(arguments);
+	if (!mock_ports || (operation != SIOCETHTOOL && operation != SIOCGIFFLAGS))
+		return __real_ioctl(fd, operation, request);
+
+	snprintf(mock_last_interface, sizeof(mock_last_interface), "%s", request->ifr_name);
+	if (sscanf(request->ifr_name, "lan%u", &port) != 1 || port < 1 ||
+	    port > mock_ports || mock_force_enodev) {
+		errno = ENODEV;
+		return -1;
+	}
+	if (operation == SIOCGIFFLAGS) {
+		request->ifr_flags = IFF_UP | IFF_RUNNING;
+		return 0;
+	}
+	{
+		struct ethtool_cmd *settings = (void *)request->ifr_data;
+
+		assert(settings->cmd == ETHTOOL_GSET);
+		settings->supported = SUPPORTED_1000baseT_Full;
+	}
+	return 0;
+}
 
 static void check_capabilities3(const char *dir, uint8_t expected_byte2)
 {
@@ -175,6 +230,94 @@ static void check_port_vlan_get_set(void)
 	}
 }
 
+static int send_ctc_get(const uint8_t *payload, size_t payload_size, uint8_t *output)
+{
+	struct pon_oam_identity identity = { .mac = {2, 1, 2, 3, 4, 5} };
+	struct pon_oam_session session = {};
+	struct pon_backend backend = {};
+	uint8_t input[PON_OAM_FRAME_MAX];
+	int len;
+
+	pon_backend_bind(&identity, &backend);
+	pon_oam_reset(&session);
+	init_ctc_frame(input, payload, payload_size);
+	len = pon_oam_receive(&session, &identity, input, 60, output);
+	assert(len >= 60);
+	assert(output[21] == 2);
+	return len;
+}
+
+static void check_port_mapping(unsigned int ports)
+{
+	uint8_t payload[] = {
+		0x11, 0x11, 0x11, 1,
+		0x36, 0x00, 0x01, 0x01, 0x01,
+		0xc7, 0x00, 0x11, 0x00
+	};
+	uint8_t output[PON_OAM_FRAME_MAX];
+	char expected[IFNAMSIZ];
+	unsigned int port;
+
+	mock_ports = ports;
+	for (port = 1; port <= ports; port++) {
+		payload[8] = port;
+		mock_last_interface[0] = 0;
+		assert(send_ctc_get(payload, sizeof(payload), output) == 60);
+		assert(!memcmp(output + 22, "\x36\x00\x01\x01", 4));
+		assert(output[26] == port);
+		assert(!memcmp(output + 27, "\xc7\x00\x11\x01\x01\x00", 6));
+		snprintf(expected, sizeof(expected), "lan%u", ports - port + 1);
+		assert(!strcmp(mock_last_interface, expected));
+	}
+	for (port = ports + 1; port <= PON_BACKEND_VLAN_PORTS; port++) {
+		payload[8] = port;
+		mock_last_interface[0] = 0;
+		assert(send_ctc_get(payload, sizeof(payload), output) == 60);
+		assert(!memcmp(output + 27, "\xc7\x00\x11\x87\x00", 5));
+		assert(!mock_last_interface[0]);
+	}
+}
+
+static void check_port_capabilities(unsigned int ports)
+{
+	uint8_t payload[] = {0x11, 0x11, 0x11, 1, 0xc7, 0x00, 0x04, 0x00};
+	uint8_t output[PON_OAM_FRAME_MAX];
+	uint64_t expected_mask = (UINT64_C(1) << ports) - 1, mask = 0;
+	unsigned int byte;
+
+	mock_ports = ports;
+	mock_force_enodev = false;
+	assert(send_ctc_get(payload, sizeof(payload), output) == 60);
+	assert(!memcmp(output + 22, "\xc7\x00\x04\x1a", 4));
+	assert(output[26] == 1);
+	assert(output[27] == ports);
+	for (byte = 0; byte < 8; byte++)
+		mask = mask << 8 | output[28 + byte];
+	assert(mask == expected_mask);
+	assert(output[36] == 0);
+	assert(output[47] == 8 && output[48] == 8);
+	assert(output[49] == 8 && output[50] == 8);
+
+	payload[6] = 0x07;
+	assert(send_ctc_get(payload, sizeof(payload), output) == 67);
+	assert(!memcmp(output + 22, "\xc7\x00\x07\x28", 4));
+	assert(output[40] == ports);
+	assert(output[46] == 0);
+}
+
+static void check_unavailable_ports(void)
+{
+	static const uint8_t payload[] = {0x11, 0x11, 0x11, 1, 0xc7, 0x00, 0x04, 0x00};
+	uint8_t output[PON_OAM_FRAME_MAX];
+
+	mock_ports = 2;
+	mock_force_enodev = true;
+	assert(send_ctc_get(payload, sizeof(payload), output) == 60);
+	assert(!memcmp(output + 22, "\xc7\x00\x04\x87\x00", 5));
+	mock_force_enodev = false;
+	mock_ports = 0;
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/pon-cap3-XXXXXX";
@@ -206,6 +349,11 @@ int main(void)
 	unlink(path);
 	rmdir(dir);
 	check_port_vlan_get_set();
-	puts("PASS: Capabilities-3 (0xC7/0x000C) and Port VLAN GET/SET (0xC7/0x0021)");
+	check_port_mapping(4);
+	check_port_capabilities(4);
+	check_port_mapping(2);
+	check_port_capabilities(2);
+	check_unavailable_ports();
+	puts("PASS: two/four-port CTC capabilities, port mapping and VLAN GET/SET");
 	return 0;
 }
