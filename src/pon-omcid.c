@@ -28,6 +28,8 @@
 #define PON_OMCI_STATUS "/var/run/pon-omci"
 #define PON_OMCI_STATUS_JSON "/var/run/pon-omci.json"
 #define PON_OMCI_RESTARTS "/var/run/pon-omci.restarts"
+#define PON_OMCI_MIB_DUMP "/var/run/pon-omci-mib.txt"
+#define PON_OMCI_MIB_SUMMARY_BYTES 512
 #define PON_OMCI_INTERFACE "pon-omci"
 #define PON_OMCI_POLL_MS 1000
 #define PON_OMCI_TYPE_MASK 0x1f
@@ -68,11 +70,18 @@
 /* Per-message OMCI diagnostics are opt-in; state transitions stay logged. */
 static volatile sig_atomic_t verbose;
 static volatile sig_atomic_t running = 1;
+static volatile sig_atomic_t dump_requested;
 
 static void toggle_verbose(int signal_number)
 {
 	(void)signal_number;
 	verbose = !verbose;
+}
+
+static void request_mib_dump(int signal_number)
+{
+	(void)signal_number;
+	dump_requested = 1;
 }
 
 static void stop_daemon(int signal_number)
@@ -118,6 +127,58 @@ static void secure_zero(void *ptr, size_t len)
 
 	while (len--)
 		*p++ = 0;
+}
+
+static int write_mib_dump(const struct omci_agent *agent)
+{
+	uint8_t *dump = NULL;
+	size_t dump_length = 0;
+	char temporary[512];
+	FILE *stream;
+	int result, error = 0;
+
+	result = rtl9617c_omci_dump_mib(agent, &dump, &dump_length);
+	if (result)
+		return result;
+	snprintf(temporary, sizeof(temporary), "%s.%ld", PON_OMCI_MIB_DUMP, (long)getpid());
+	stream = open_private_temp(temporary);
+	if (!stream) {
+		error = errno;
+	} else {
+		if (dump_length && fwrite(dump, 1, dump_length, stream) != dump_length)
+			error = errno ? errno : EIO;
+		if (fclose(stream) && !error)
+			error = errno;
+		if (!error && rename(temporary, PON_OMCI_MIB_DUMP))
+			error = errno;
+		if (error)
+			unlink(temporary);
+	}
+	rtl9617c_omci_free_dump(dump, dump_length);
+	return error ? -error : 0;
+}
+
+static void capture_mib_dump(const struct omci_agent *agent, bool log_summary,
+	char *last_summary, size_t last_summary_size)
+{
+	char summary[PON_OMCI_MIB_SUMMARY_BYTES];
+	int result = write_mib_dump(agent);
+	int length;
+
+	if (result) {
+		syslog(LOG_ERR, "OMCI MIB dump failed: %s", strerror(-result));
+		return;
+	}
+	if (!log_summary)
+		return;
+	length = rtl9617c_omci_provisioning_summary(agent, (uint8_t *)summary, sizeof(summary) - 1);
+	if (length <= 0)
+		return;
+	summary[length] = '\0';
+	if (!strcmp(last_summary, summary))
+		return;
+	snprintf(last_summary, last_summary_size, "%s", summary);
+	syslog(LOG_INFO, "OMCI %s", summary);
 }
 
 static int fputs_json_string(FILE *stream, const char *text)
@@ -666,6 +727,7 @@ int main(int argc, char **argv)
 	struct pollfd pollfd;
 	char starttime[PON_OMCI_STARTTIME_BYTES], mode[32] = "unknown";
 	char detail[PON_OMCI_DETAIL_BYTES];
+	char last_summary[PON_OMCI_MIB_SUMMARY_BYTES] = "";
 	bool verbose_option = false;
 
 	if (argc == 2 && !strcmp(argv[1], "--verbose"))
@@ -694,6 +756,7 @@ int main(int argc, char **argv)
 	signal(SIGTERM, stop_daemon);
 	signal(SIGINT, stop_daemon);
 	signal(SIGUSR1, toggle_verbose);
+	signal(SIGUSR2, request_mib_dump);
 	verbose = verbose_option || config_log_verbose();
 	result = read_starttime(starttime);
 	if (result) { fprintf(stderr, "OMCI process identity: %s\n", strerror(-result)); return 1; }
@@ -724,6 +787,13 @@ int main(int argc, char **argv)
 	while (running) {
 		paths_configured(&session);
 		int length;
+		bool refresh_dump = false;
+		bool mib_committed = false;
+
+		if (dump_requested) {
+			dump_requested = 0;
+			capture_mib_dump(agent, verbose, last_summary, sizeof(last_summary));
+		}
 
 		if (session != previous_session) {
 			rtl9617c_omci_epoch(agent);
@@ -760,6 +830,8 @@ int main(int argc, char **argv)
 		switch (observation.last_rx_type) {
 		case PON_OMCI_TYPE_MIB_UPLOAD:
 			observation.mib_upload++;
+			if (verbose && observation.mib_upload == 1)
+				refresh_dump = true;
 			break;
 		case PON_OMCI_TYPE_MIB_UPLOAD_NEXT:
 			observation.mib_upload_next++;
@@ -787,6 +859,9 @@ int main(int argc, char **argv)
 		}
 		length = rtl9617c_omci_dispatch_apply(agent, input, (size_t)rx_length,
 			output, sizeof(output), &backend_result, apply_paths, &business);
+		mib_committed = rtl9617c_omci_take_mib_commit(agent);
+		if (verbose && (refresh_dump || mib_committed))
+			capture_mib_dump(agent, true, last_summary, sizeof(last_summary));
 		if (backend_result < 0) {
 			business.error = backend_result;
 			snprintf(observation.last_error, sizeof(observation.last_error),

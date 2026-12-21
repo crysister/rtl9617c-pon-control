@@ -244,7 +244,61 @@ struct UploadRecord {
     values: Vec<u8>,
 }
 
+fn debug_dump_attribute_is_sensitive(class_id: u16, attribute_index: u8) -> bool {
+    match class_id {
+        // CTC LOID authentication: attr 2 = LOID, attr 3 = password.
+        CLASS_CTC_LOID_AUTH => matches!(attribute_index, 2 | 3),
+        // ONU-G mirrors the same credentials in attr 10 (LOID) and attr 11 (password).
+        CLASS_ONU_G => matches!(attribute_index, 10 | 11),
+        // Enhanced security control: OLT/ONU challenges, responses and derived keys.
+        CLASS_ENHANCED_SECURITY_CONTROL => {
+            matches!(attribute_index, 2 | 5 | 6 | 7 | 10 | 11)
+        }
+        _ => false,
+    }
+}
+
 impl Mib {
+    /// Render the simulated MIB as text for offline analysis.
+    ///
+    /// Pure in-memory formatter: credentials (Class 65530 LOID/password and
+    /// Class 256 attr 10/11) and enhanced-security challenge/response/key
+    /// material (Class 332 attributes 2/5/6/7/10/11) are replaced with
+    /// `[redacted len=N]`. File I/O, signals and logging live in the FFI /
+    /// daemon boundary.
+    pub fn format_debug_dump(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "# pon-omcid MIB dump ({} entities)", self.entities.len());
+        for (&(class, id), entity) in &self.entities {
+            let _ = writeln!(out, "class {class} entity {id:#06x}");
+            for (index, attr) in &entity.attributes {
+                if debug_dump_attribute_is_sensitive(class, *index) {
+                    let _ = writeln!(out, "  attr {index}: [redacted len={}]", attr.value.len());
+                    for (row_index, (key, row)) in attr.table_rows.iter().enumerate() {
+                        let _ = writeln!(
+                            out,
+                            "    row #{row_index}: [redacted len={}] (key len={})",
+                            row.len(),
+                            key.len()
+                        );
+                    }
+                    continue;
+                }
+                let hex: String = attr.value.iter().map(|b| format!("{b:02x}")).collect();
+                let _ = writeln!(out, "  attr {index}: {hex}");
+                if !attr.table_rows.is_empty() {
+                    for (key, row) in &attr.table_rows {
+                        let kh: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                        let rh: String = row.iter().map(|b| format!("{b:02x}")).collect();
+                        let _ = writeln!(out, "    row[{kh}]: {rh}");
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn from_identity(identity: &IdentityConfig) -> Self {
         let onu_serial: [u8; 8] = identity
             .onu_g_serial()
@@ -1796,6 +1850,22 @@ impl Mib {
         snapshot
     }
 
+    /// Single-line provisioning derivation summary for deduplicated syslog output.
+    pub fn provisioning_summary(&self) -> String {
+        let snapshot = self.provisioning_snapshot();
+        format!(
+            "provisioning: tconts={} gem_ports={} iwtps={} vlan_rules={} data_paths={} unicast_vlans={} multicast_vlans={} igmp_vlans={}",
+            snapshot.configured_tconts,
+            snapshot.gem_ports,
+            snapshot.gem_interworking_tps,
+            snapshot.vlan_rules,
+            snapshot.data_paths.len(),
+            snapshot.vlan_ids.len(),
+            snapshot.multicast_vlan_ids.len(),
+            snapshot.igmp_upstream_vlan_ids.len(),
+        )
+    }
+
     pub fn update_queue_bindings(&mut self, request: &Request<'_>) -> Result<(), i32> {
         let previous_queues: BTreeSet<_> = self.gem_queue_bindings.values()
             .map(|&(queue, _)| queue).collect();
@@ -2084,6 +2154,64 @@ mod tests {
             enhanced_security: true,
             psk: Some([1; 16]),
         }
+    }
+
+    #[test]
+    fn format_debug_dump_redacts_credentials_and_security_material() {
+        let identity = IdentityConfig {
+            loid: b"loid-secret-0123456789".to_vec(),
+            loid_password: b"pwd-secret!!".to_vec(),
+            ..IdentityConfig::default()
+        };
+        let mut mib = Mib::from_identity(&identity);
+        assert_eq!(
+            mib.entities[&(CLASS_CTC_LOID_AUTH, 0)].attributes[&2].value.len(),
+            24
+        );
+        assert_eq!(
+            mib.entities[&(CLASS_CTC_LOID_AUTH, 0)].attributes[&3].value.len(),
+            12
+        );
+
+        let security = mib
+            .entities
+            .get_mut(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
+            .expect("enhanced security entity");
+        // Attribute 1 is not secret and must still be visible in the dump.
+        security.attributes.get_mut(&1).unwrap().value = vec![0x11; 16];
+        let sensitive_rows = [(2u8, 17usize), (5, 16), (6, 16), (7, 17), (10, 16), (11, 18)];
+        for (index, row_len) in sensitive_rows {
+            let attr = security
+                .attributes
+                .get_mut(&index)
+                .unwrap_or_else(|| panic!("security attribute {index}"));
+            attr.value = vec![0xde, 0xad];
+            attr.table_rows.insert(vec![0x91], vec![0xca; row_len]);
+        }
+
+        let dump = mib.format_debug_dump();
+        assert!(dump.starts_with("# pon-omcid MIB dump ("));
+        assert!(dump.contains("class 256 entity 0x0000"));
+        assert!(dump.contains("  attr 10: [redacted len=24]"));
+        assert!(dump.contains("  attr 11: [redacted len=12]"));
+        assert!(dump.contains("class 65530 entity 0x0000"));
+        assert!(dump.contains("  attr 2: [redacted len=24]"));
+        assert!(dump.contains("  attr 3: [redacted len=12]"));
+        assert!(dump.contains("  attr 4: 00"));
+        assert!(dump.contains("class 332 entity 0x0000"));
+        assert!(dump.contains("  attr 1: 11111111111111111111111111111111"));
+        for (index, row_len) in sensitive_rows {
+            assert!(dump.contains(&format!("  attr {index}: [redacted len=2]")));
+            assert!(dump.contains(&format!(
+                "    row #0: [redacted len={row_len}] (key len=1)"
+            )));
+        }
+        // Raw LOID/password bytes ("loid", "pwd-") and key material (de ad / ca ca)
+        // must never appear in the dump.
+        assert!(!dump.contains("6c6f6964"), "dump:\n{dump}");
+        assert!(!dump.contains("7077642d"), "dump:\n{dump}");
+        assert!(!dump.contains("dead"));
+        assert!(!dump.contains("caca"));
     }
 
     #[test]
