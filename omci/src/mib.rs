@@ -244,30 +244,47 @@ struct UploadRecord {
     values: Vec<u8>,
 }
 
-/// Set PON_OMCID_DEBUG=1 to log provisioning derivation decisions and dump the MIB.
-pub fn debug_enabled() -> bool {
-    std::env::var("PON_OMCID_DEBUG").map(|v| v == "1").unwrap_or(false)
-}
-
-pub fn debug_log(message: &str) {
-    if debug_enabled() {
-        eprintln!("pon-omcid: {message}");
+fn debug_dump_attribute_is_sensitive(class_id: u16, attribute_index: u8) -> bool {
+    match class_id {
+        // CTC LOID authentication: attr 2 = LOID, attr 3 = password.
+        CLASS_CTC_LOID_AUTH => matches!(attribute_index, 2 | 3),
+        // ONU-G mirrors the same credentials in attr 10 (LOID) and attr 11 (password).
+        CLASS_ONU_G => matches!(attribute_index, 10 | 11),
+        // Enhanced security control: OLT/ONU challenges, responses and derived keys.
+        CLASS_ENHANCED_SECURITY_CONTROL => {
+            matches!(attribute_index, 2 | 5 | 6 | 7 | 10 | 11)
+        }
+        _ => false,
     }
 }
 
 impl Mib {
-    /// Dump the full simulated MIB to /tmp/pon-mib-dump.txt for offline analysis.
-    /// Only writes when PON_OMCID_DEBUG=1; never fails the caller.
-    pub fn dump_debug(&self) {
-        if !debug_enabled() {
-            return;
-        }
+    /// Render the simulated MIB as text for offline analysis.
+    ///
+    /// Pure in-memory formatter: credentials (Class 65530 LOID/password and
+    /// Class 256 attr 10/11) and enhanced-security challenge/response/key
+    /// material (Class 332 attributes 2/5/6/7/10/11) are replaced with
+    /// `[redacted len=N]`. File I/O, signals and logging live in the FFI /
+    /// daemon boundary.
+    pub fn format_debug_dump(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
         let _ = writeln!(out, "# pon-omcid MIB dump ({} entities)", self.entities.len());
         for (&(class, id), entity) in &self.entities {
             let _ = writeln!(out, "class {class} entity {id:#06x}");
             for (index, attr) in &entity.attributes {
+                if debug_dump_attribute_is_sensitive(class, *index) {
+                    let _ = writeln!(out, "  attr {index}: [redacted len={}]", attr.value.len());
+                    for (row_index, (key, row)) in attr.table_rows.iter().enumerate() {
+                        let _ = writeln!(
+                            out,
+                            "    row #{row_index}: [redacted len={}] (key len={})",
+                            row.len(),
+                            key.len()
+                        );
+                    }
+                    continue;
+                }
                 let hex: String = attr.value.iter().map(|b| format!("{b:02x}")).collect();
                 let _ = writeln!(out, "  attr {index}: {hex}");
                 if !attr.table_rows.is_empty() {
@@ -279,7 +296,7 @@ impl Mib {
                 }
             }
         }
-        let _ = std::fs::write("/tmp/pon-mib-dump.txt", out);
+        out
     }
 
     pub fn from_identity(identity: &IdentityConfig) -> Self {
@@ -527,48 +544,17 @@ impl Mib {
         }
 
         match request.action {
-            ACTION_CREATE => {
-                let response = self.handle_create(request);
-                if response.result() == Some(RESULT_SUCCESS) {
-                    self.dump_debug();
-                }
-                response
-            }
-            ACTION_DELETE => {
-                let response = self.handle_delete(request);
-                if response.result() == Some(RESULT_SUCCESS) {
-                    self.dump_debug();
-                }
-                response
-            }
+            ACTION_CREATE => self.handle_create(request),
+            ACTION_DELETE => self.handle_delete(request),
             ACTION_GET | ACTION_GET_CURRENT_DATA => self.handle_get(request),
             ACTION_GET_ALL_ALARMS => self.handle_get_all_alarms(request),
             ACTION_GET_ALL_ALARMS_NEXT => self.handle_get_all_alarms_next(request),
             ACTION_GET_NEXT => self.handle_get_next(request),
-            ACTION_SET => {
-                let response = self.handle_set(request);
-                if response.result() == Some(RESULT_SUCCESS) {
-                    self.dump_debug();
-                }
-                response
-            }
-            ACTION_SET_TABLE => {
-                let response = self.handle_set_table(request);
-                if response.result() == Some(RESULT_SUCCESS) {
-                    self.dump_debug();
-                }
-                response
-            }
+            ACTION_SET => self.handle_set(request),
+            ACTION_SET_TABLE => self.handle_set_table(request),
             ACTION_MIB_UPLOAD => self.handle_mib_upload(request),
             ACTION_MIB_UPLOAD_NEXT => self.handle_mib_upload_next(request),
-            ACTION_MIB_RESET => {
-                let response = self.handle_mib_reset(request);
-                if response.result() == Some(RESULT_SUCCESS) {
-                    debug_log("MIB reset: rebuilt simulated MIB");
-                    self.dump_debug();
-                }
-                response
-            }
+            ACTION_MIB_RESET => self.handle_mib_reset(request),
             ACTION_SYNCHRONIZE_TIME => self.handle_synchronize_time(request),
             _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
         }
@@ -1736,7 +1722,6 @@ impl Mib {
          * Class 281 activates its downstream GEM at creation time. Existing bridge
          * paths preserve concrete VIDs; DATA_PATH_VLAN_ANY represents GEM-wide delivery.
          */
-        let multicast_candidates = multicast_by_iwtp.len();
         for path in multicast_by_iwtp.into_values() {
             if !bridged_multicast.contains(&path.gem_id) && !snapshot
                 .data_paths
@@ -1790,21 +1775,6 @@ impl Mib {
             )
         });
         snapshot.data_paths.dedup();
-        debug_log(&format!(
-            "provisioning: tconts={} (unassigned-alloc {}) gem_ctps={} iwtps={} unicast_candidates={} multicast={} data_paths={} vlan_rules={}",
-            snapshot.configured_tconts,
-            tcont_alloc.values().filter(|&&a| a == 0xffff).count(),
-            gem_id_by_entity.len(),
-            snapshot.gem_interworking_tps,
-            unicast_by_entity.len(),
-            multicast_candidates,
-            snapshot.data_paths.len(),
-            snapshot.vlan_rules,
-        ));
-        // The OLT may provision in pull mode (MIB Upload only, no Create/Set),
-        // so dump_debug() would never fire from mutation handlers alone.
-        // Also dump here: provisioning derivation runs on every MIB sync.
-        self.dump_debug();
         /*
          * A VLAN Tagging Filter gains its role from the associated MAC bridge port.
          * The resolved GEM or Class 281 reference classifies unicast and multicast VLANs.
@@ -1878,6 +1848,22 @@ impl Mib {
             }
         }
         snapshot
+    }
+
+    /// Single-line provisioning derivation summary for deduplicated syslog output.
+    pub fn provisioning_summary(&self) -> String {
+        let snapshot = self.provisioning_snapshot();
+        format!(
+            "provisioning: tconts={} gem_ports={} iwtps={} vlan_rules={} data_paths={} unicast_vlans={} multicast_vlans={} igmp_vlans={}",
+            snapshot.configured_tconts,
+            snapshot.gem_ports,
+            snapshot.gem_interworking_tps,
+            snapshot.vlan_rules,
+            snapshot.data_paths.len(),
+            snapshot.vlan_ids.len(),
+            snapshot.multicast_vlan_ids.len(),
+            snapshot.igmp_upstream_vlan_ids.len(),
+        )
     }
 
     pub fn update_queue_bindings(&mut self, request: &Request<'_>) -> Result<(), i32> {
@@ -2168,6 +2154,64 @@ mod tests {
             enhanced_security: true,
             psk: Some([1; 16]),
         }
+    }
+
+    #[test]
+    fn format_debug_dump_redacts_credentials_and_security_material() {
+        let identity = IdentityConfig {
+            loid: b"loid-secret-0123456789".to_vec(),
+            loid_password: b"pwd-secret!!".to_vec(),
+            ..IdentityConfig::default()
+        };
+        let mut mib = Mib::from_identity(&identity);
+        assert_eq!(
+            mib.entities[&(CLASS_CTC_LOID_AUTH, 0)].attributes[&2].value.len(),
+            24
+        );
+        assert_eq!(
+            mib.entities[&(CLASS_CTC_LOID_AUTH, 0)].attributes[&3].value.len(),
+            12
+        );
+
+        let security = mib
+            .entities
+            .get_mut(&(CLASS_ENHANCED_SECURITY_CONTROL, 0))
+            .expect("enhanced security entity");
+        // Attribute 1 is not secret and must still be visible in the dump.
+        security.attributes.get_mut(&1).unwrap().value = vec![0x11; 16];
+        let sensitive_rows = [(2u8, 17usize), (5, 16), (6, 16), (7, 17), (10, 16), (11, 18)];
+        for (index, row_len) in sensitive_rows {
+            let attr = security
+                .attributes
+                .get_mut(&index)
+                .unwrap_or_else(|| panic!("security attribute {index}"));
+            attr.value = vec![0xde, 0xad];
+            attr.table_rows.insert(vec![0x91], vec![0xca; row_len]);
+        }
+
+        let dump = mib.format_debug_dump();
+        assert!(dump.starts_with("# pon-omcid MIB dump ("));
+        assert!(dump.contains("class 256 entity 0x0000"));
+        assert!(dump.contains("  attr 10: [redacted len=24]"));
+        assert!(dump.contains("  attr 11: [redacted len=12]"));
+        assert!(dump.contains("class 65530 entity 0x0000"));
+        assert!(dump.contains("  attr 2: [redacted len=24]"));
+        assert!(dump.contains("  attr 3: [redacted len=12]"));
+        assert!(dump.contains("  attr 4: 00"));
+        assert!(dump.contains("class 332 entity 0x0000"));
+        assert!(dump.contains("  attr 1: 11111111111111111111111111111111"));
+        for (index, row_len) in sensitive_rows {
+            assert!(dump.contains(&format!("  attr {index}: [redacted len=2]")));
+            assert!(dump.contains(&format!(
+                "    row #0: [redacted len={row_len}] (key len=1)"
+            )));
+        }
+        // Raw LOID/password bytes ("loid", "pwd-") and key material (de ad / ca ca)
+        // must never appear in the dump.
+        assert!(!dump.contains("6c6f6964"), "dump:\n{dump}");
+        assert!(!dump.contains("7077642d"), "dump:\n{dump}");
+        assert!(!dump.contains("dead"));
+        assert!(!dump.contains("caca"));
     }
 
     #[test]

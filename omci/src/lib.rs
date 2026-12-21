@@ -33,6 +33,7 @@ pub struct Identity {
 
 pub struct Agent {
     mib: Mib,
+    mib_commit: bool,
     led_auth: u8,
     cache: VecDeque<(Vec<u8>, Response)>,
     notifications: VecDeque<Vec<u8>>,
@@ -61,6 +62,7 @@ pub unsafe extern "C" fn rtl9617c_omci_new(identity: *const Identity) -> *mut Ag
     };
     Box::into_raw(Box::new(Agent {
         mib: Mib::from_identity(&identity),
+        mib_commit: false,
         led_auth: 0,
         cache: VecDeque::new(),
         notifications: VecDeque::new(),
@@ -163,6 +165,7 @@ pub unsafe extern "C" fn rtl9617c_omci_dispatch(
                     return -28;
                 }
                 agent.mib = candidate;
+                agent.mib_commit = true;
                 update_led_auth(agent, &request);
             }
             response
@@ -233,6 +236,7 @@ pub unsafe extern "C" fn rtl9617c_omci_dispatch_apply(
         }
         // Commit the MIB, reply cache and notifications only after hardware accepts it.
         agent.mib = candidate;
+        agent.mib_commit = true;
         update_led_auth(agent, &request);
     }
     // Dispatch against the committed MIB would execute the mutation twice.
@@ -243,6 +247,56 @@ pub unsafe extern "C" fn rtl9617c_omci_dispatch_apply(
     if agent.cache.len() >= 32 { agent.cache.pop_front(); }
     agent.cache.push_back((frame.to_vec(), response.clone()));
     copy_output(response.as_bytes(), output, output_capacity)
+}
+
+/// Read and clear the "MIB changed and was committed" flag for the last dispatch.
+#[no_mangle]
+pub unsafe extern "C" fn rtl9617c_omci_take_mib_commit(agent: *mut Agent) -> bool {
+    let Some(agent) = agent.as_mut() else { return false };
+    let committed = agent.mib_commit;
+    agent.mib_commit = false;
+    committed
+}
+
+/// Render the committed MIB as UTF-8 text with sensitive fields redacted.
+/// On success writes a `Box<[u8]>` allocation to `output`/`output_length`
+/// (caller must release with `rtl9617c_omci_free_dump`).
+#[no_mangle]
+pub unsafe extern "C" fn rtl9617c_omci_dump_mib(
+    agent: *const Agent,
+    output: *mut *mut u8,
+    output_length: *mut usize,
+) -> i32 {
+    let Some(agent) = agent.as_ref() else { return -22 };
+    if output.is_null() || output_length.is_null() { return -22; }
+    let bytes = agent.mib.format_debug_dump().into_bytes().into_boxed_slice();
+    let length = bytes.len();
+    let raw = Box::into_raw(bytes) as *mut u8;
+    *output = raw;
+    *output_length = length;
+    0
+}
+
+/// Release a buffer returned by `rtl9617c_omci_dump_mib`.
+#[no_mangle]
+pub unsafe extern "C" fn rtl9617c_omci_free_dump(output: *mut u8, output_length: usize) {
+    if output.is_null() { return; }
+    let raw = std::ptr::slice_from_raw_parts_mut(output, output_length);
+    drop(Box::from_raw(raw));
+}
+
+/// Copy a one-line provisioning summary (UTF-8, not NUL-terminated) into `output`.
+/// Returns the byte length written, -22 on invalid arguments, -28 if capacity is too small.
+#[no_mangle]
+pub unsafe extern "C" fn rtl9617c_omci_provisioning_summary(
+    agent: *const Agent,
+    output: *mut u8,
+    output_capacity: usize,
+) -> i32 {
+    let Some(agent) = agent.as_ref() else { return -22 };
+    if output.is_null() { return -22; }
+    let summary = agent.mib.provisioning_summary();
+    copy_output(summary.as_bytes(), output, output_capacity)
 }
 
 #[no_mangle]
