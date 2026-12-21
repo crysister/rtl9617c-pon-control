@@ -860,8 +860,6 @@ int main(int argc, char **argv)
 		length = rtl9617c_omci_dispatch_apply(agent, input, (size_t)rx_length,
 			output, sizeof(output), &backend_result, apply_paths, &business);
 		mib_committed = rtl9617c_omci_take_mib_commit(agent);
-		if (verbose && (refresh_dump || mib_committed))
-			capture_mib_dump(agent, true, last_summary, sizeof(last_summary));
 		if (backend_result < 0) {
 			business.error = backend_result;
 			snprintf(observation.last_error, sizeof(observation.last_error),
@@ -924,6 +922,8 @@ int main(int argc, char **argv)
 			if (observation.last_tx_type == PON_OMCI_TYPE_AVC)
 				observation.avc++;
 		}
+		if (verbose && (refresh_dump || mib_committed))
+			capture_mib_dump(agent, true, last_summary, sizeof(last_summary));
 	}
 	if (running)
 		perror("OMCI transport");
