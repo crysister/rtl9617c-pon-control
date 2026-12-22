@@ -20,6 +20,9 @@ struct pon_identity_defaults {
 /* Parse a standard ITU-T G.988 OMCC version (0x80..0xb4, hex "0xXX" or decimal). */
 bool pon_parse_omcc_version(const char *text, uint8_t *out);
 
+/* Parse a 32-hex-character (16-byte) OMCI Enhanced Security PSK; zeros out on failure. */
+bool pon_parse_omci_psk(const char *text, uint8_t out[16]);
+
 /* Extract a 4-byte ASCII vendor ID from a 12-char ASCII+hex or 16-char hex PON SN. */
 bool pon_vendor_from_serial(const char *serial, char out[5]);
 

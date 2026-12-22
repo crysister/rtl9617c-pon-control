@@ -130,6 +130,29 @@ bool pon_parse_omcc_version(const char *text, uint8_t *out)
 	return true;
 }
 
+bool pon_parse_omci_psk(const char *text, uint8_t out[16])
+{
+	size_t i;
+
+	if (out)
+		memset(out, 0, 16);
+	if (!text || strlen(text) != 32)
+		return false;
+	for (i = 0; i < 16; i++) {
+		int hi = hex_nibble(text[i * 2]);
+		int lo = hex_nibble(text[i * 2 + 1]);
+
+		if (hi < 0 || lo < 0) {
+			if (out)
+				memset(out, 0, 16);
+			return false;
+		}
+		if (out)
+			out[i] = (uint8_t)((hi << 4) | lo);
+	}
+	return true;
+}
+
 static void set_fallback(char *dst, size_t capacity, const char *value)
 {
 	if (!dst[0] && value && value[0])

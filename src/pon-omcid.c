@@ -2,7 +2,6 @@
 /* OMCI transport and UCI identity for the native RTL9617C ITU backend. */
 #include <arpa/inet.h>
 #include <errno.h>
-#include <ctype.h>
 #include <fcntl.h>
 #include <linux/if_packet.h>
 #include <net/ethernet.h>
@@ -560,11 +559,15 @@ static int load_identity(struct omci_identity *identity)
 	identity->omcc_version = defaults.omcc_version;
 	if (version && version[0]) {
 		if (!pon_parse_omcc_version(version, &identity->omcc_version)) {
+			syslog(LOG_ERR, "Invalid UCI pon.pon.omcc_version '%s' (expected 0x80..0xb4)",
+			       version);
 			result = -EINVAL;
 			goto out;
 		}
 	}
 	if (disable_security && disable_security[0] && strcmp(disable_security, "0") && strcmp(disable_security, "1")) {
+		syslog(LOG_ERR, "Invalid UCI pon.pon.disable_enhanced_security '%s' (expected 0 or 1)",
+		       disable_security);
 		result = -EINVAL; goto out;
 	}
 	identity->disable_enhanced_security = disable_security && !strcmp(disable_security, "1");
@@ -587,11 +590,16 @@ static int load_identity(struct omci_identity *identity)
 	identity_field(&config, "operator_id", "CTC", identity->operator_id, sizeof(identity->operator_id));
 	const char *psk = pon_config_option(&config, "omci_psk");
 	if (psk && psk[0]) {
-		if (strlen(psk) != 32) { result = -EINVAL; goto out; }
-		for (i = 0; i < 32; i++) if (!isxdigit((unsigned char)psk[i])) { result = -EINVAL; goto out; }
-		for (i = 0; i < 16; i++)
-			if (sscanf(psk + i * 2, "%2hhx", &identity->psk[i]) != 1) { result = -EINVAL; goto out; }
-		identity->has_psk = 1;
+		if (pon_parse_omci_psk(psk, identity->psk)) {
+			identity->has_psk = 1;
+		} else {
+			syslog(LOG_WARNING,
+			       "Ignoring invalid UCI pon.pon.omci_psk (len=%zu; expected 32 hex chars); falling back to default PSK",
+			       strlen(psk));
+			fprintf(stderr,
+				"pon-omcid: ignoring invalid UCI pon.pon.omci_psk (len=%zu; expected 32 hex chars); falling back to default PSK\n",
+				strlen(psk));
+		}
 	}
 out:
 	uci_free_context(config.context);
@@ -889,13 +897,26 @@ int main(int argc, char **argv)
 			unsigned int resp_offset = (length >= PON_OMCI_BASELINE_HEADER_BYTES &&
 				output[3] == PON_OMCI_EXTENDED_DEVICE_ID) ? 10U : 8U;
 			unsigned int resp_code = length > (int)resp_offset ? output[resp_offset] : 0xffU;
+			unsigned int mask = ((unsigned int)input[mask_offset] << 8) | input[mask_offset + 1];
 
 			clock_gettime(CLOCK_MONOTONIC, &security_replied);
-			syslog(LOG_INFO, "Class332 SET rx=%lld.%09ld tx=%lld.%09ld tid=%02x%02x mask=%02x%02x backend=%d response=%u sent=%d",
-				(long long)security_received.tv_sec, security_received.tv_nsec,
-				(long long)security_replied.tv_sec, security_replied.tv_nsec,
-				input[0], input[1], input[mask_offset], input[mask_offset + 1],
-				backend_result, resp_code, send_error ? -send_error : result);
+			if (mask == 0x8000U && rx_length >= (int)(mask_offset + 18U)) {
+				char caps[33];
+
+				for (unsigned int i = 0; i < 16; i++)
+					snprintf(caps + i * 2, 3, "%02x", input[mask_offset + 2 + i]);
+				syslog(LOG_INFO, "Class332 SET rx=%lld.%09ld tx=%lld.%09ld tid=%02x%02x enc=%02x mask=%04x caps=%s backend=%d response=%u sent=%d",
+					(long long)security_received.tv_sec, security_received.tv_nsec,
+					(long long)security_replied.tv_sec, security_replied.tv_nsec,
+					input[0], input[1], input[3], mask, caps,
+					backend_result, resp_code, send_error ? -send_error : result);
+			} else {
+				syslog(LOG_INFO, "Class332 SET rx=%lld.%09ld tx=%lld.%09ld tid=%02x%02x enc=%02x mask=%04x backend=%d response=%u sent=%d",
+					(long long)security_received.tv_sec, security_received.tv_nsec,
+					(long long)security_replied.tv_sec, security_replied.tv_nsec,
+					input[0], input[1], input[3], mask,
+					backend_result, resp_code, send_error ? -send_error : result);
+			}
 		}
 		if (result < 0) { if (send_error == ENETDOWN) continue; break; }
 		transmitted++;

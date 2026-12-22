@@ -36,6 +36,7 @@ int main(void)
 	char board_path[512];
 	struct pon_identity_defaults def;
 	uint8_t omcc = 0;
+	uint8_t psk[16];
 	char vendor[5];
 
 	assert(sysfs_dir != NULL && board_dir != NULL);
@@ -53,6 +54,24 @@ int main(void)
 	assert(!pon_parse_omcc_version("", &omcc));
 	assert(!pon_parse_omcc_version("0x", &omcc));
 	assert(!pon_parse_omcc_version("bad", &omcc));
+
+	/* 1b) OMCI PSK parser accepts 32 hex chars and zeroes out on any invalid input. */
+	memset(psk, 0xaa, sizeof(psk));
+	assert(pon_parse_omci_psk("0102030405060708090a0b0c0d0e0fA0", psk));
+	assert(psk[0] == 0x01 && psk[14] == 0x0f && psk[15] == 0xa0);
+	memset(psk, 0xaa, sizeof(psk));
+	assert(!pon_parse_omci_psk("", psk));
+	assert(psk[0] == 0 && psk[15] == 0);
+	memset(psk, 0xaa, sizeof(psk));
+	assert(!pon_parse_omci_psk("01020304", psk));
+	assert(psk[0] == 0 && psk[15] == 0);
+	memset(psk, 0xaa, sizeof(psk));
+	assert(!pon_parse_omci_psk("0102030405060708090a0b0c0d0e0f00ff", psk));
+	assert(psk[0] == 0 && psk[15] == 0);
+	memset(psk, 0xaa, sizeof(psk));
+	assert(!pon_parse_omci_psk("0102030405060708090a0b0c0d0e0fZZ", psk));
+	assert(psk[0] == 0 && psk[15] == 0);
+	assert(!pon_parse_omci_psk(NULL, psk));
 
 	/* 2) Serial-to-vendor helper supports both 12-char ASCII+hex and 16-char hex. */
 	assert(pon_vendor_from_serial("YHTC12345678", vendor) && !strcmp(vendor, "YHTC"));
