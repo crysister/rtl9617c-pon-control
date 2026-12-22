@@ -31,7 +31,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/rtl9617c-pon-control
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Native RTL9617C PON identity, EPON OAM and ITU OMCI control
+  TITLE:=Native Realtek Taurus (RTL9617C/9615C/9607DM) PON identity, EPON OAM & ITU OMCI control
   DEPENDS:=@TARGET_rtl9617c +libuci +libgcc +ucode +ucode-mod-fs +ucode-mod-uci
 endef
 
