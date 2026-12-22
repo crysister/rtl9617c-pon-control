@@ -32,7 +32,7 @@ define Package/rtl9617c-pon-control
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Native Realtek Taurus (RTL9617C/9615C/9607DM) PON identity, EPON OAM & ITU OMCI control
-  DEPENDS:=@TARGET_rtl9617c +libuci +libgcc +ucode +ucode-mod-fs +ucode-mod-uci
+  DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c) +libuci +libgcc +ucode +ucode-mod-fs +ucode-mod-uci
 endef
 
 define Build/Prepare
