@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::config::{fixed_width, IdentityConfig};
 use super::protocol::{
-    attribute_bit, Request, Response, ACTION_CREATE, ACTION_DELETE, ACTION_GET,
+    attribute_bit, Encoding, Request, Response, ACTION_CREATE, ACTION_DELETE, ACTION_GET,
     ACTION_GET_ALL_ALARMS, ACTION_GET_ALL_ALARMS_NEXT, ACTION_GET_CURRENT_DATA, ACTION_GET_NEXT,
     ACTION_MIB_RESET, ACTION_MIB_UPLOAD, ACTION_MIB_UPLOAD_NEXT, ACTION_SET, ACTION_SET_TABLE,
-    ACTION_SYNCHRONIZE_TIME, BASELINE_UPLOAD_VALUE_CAPACITY, RESULT_ATTRIBUTE_FAILED,
+    ACTION_SYNCHRONIZE_TIME, ACTION_TEST, BASELINE_UPLOAD_VALUE_CAPACITY, RESULT_ATTRIBUTE_FAILED,
     RESULT_COMMAND_NOT_SUPPORTED, RESULT_INSTANCE_EXISTS, RESULT_PARAMETER_ERROR,
     RESULT_PROCESSING_ERROR, RESULT_SUCCESS, RESULT_UNKNOWN_INSTANCE, RESULT_UNKNOWN_ME,
 };
@@ -33,6 +33,46 @@ const ENHANCED_SECURITY_ONU_CHALLENGE_ROWS: usize = 3;
 const ANI_G_GEM_BLOCK_LENGTH: u16 = 48;
 const ANI_G_OPTICAL_UNSUPPORTED: u16 = 0x8000;
 const ANI_G_RESPONSE_TIME_NS: u16 = 35_000;
+const ANI_G_TEST_SELF: u8 = 0x07;
+const ANI_G_TEST_RESULT_LEN: usize = 15;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransceiverDiagnostics {
+    pub temperature_raw: i16,
+    pub voltage_raw: u16,
+    pub bias_raw: u16,
+    pub tx_power_raw: u16,
+    pub rx_power_raw: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TestResultNotification {
+    pub encoding: Encoding,
+    pub tci: u16,
+    pub class_id: u16,
+    pub entity_id: u16,
+    pub payload: Vec<u8>,
+}
+
+fn optical_power_attr_dbm(raw_0p1_uw: u16) -> u16 {
+    if raw_0p1_uw == 0 {
+        return ANI_G_OPTICAL_UNSUPPORTED;
+    }
+    let dbm = 10.0 * (f64::from(raw_0p1_uw) / 10_000.0).log10();
+    let scaled = (dbm * 500.0).round().clamp(-32_767.0, f64::from(i16::MAX)) as i16;
+    scaled as u16
+}
+
+fn optical_power_test_dbu(raw_0p1_uw: u16) -> u16 {
+    if raw_0p1_uw == 0 {
+        return 0;
+    }
+    let dbm = 10.0 * (f64::from(raw_0p1_uw) / 10_000.0).log10();
+    let scaled = ((dbm + 30.0) * 500.0)
+        .round()
+        .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+    scaled as u16
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttributeValueChange {
@@ -226,6 +266,8 @@ pub struct Mib {
     onu_serial: [u8; 8],
     pending_master_session_key: Option<[u8; 16]>,
     attribute_value_changes: Vec<AttributeValueChange>,
+    test_results: Vec<TestResultNotification>,
+    transceiver: Option<TransceiverDiagnostics>,
     enhanced_security: bool,
     psk: Option<[u8; 16]>,
 }
@@ -319,6 +361,8 @@ impl Mib {
             onu_serial,
             pending_master_session_key: None,
             attribute_value_changes: Vec::new(),
+            test_results: Vec::new(),
+            transceiver: None,
             enhanced_security: !identity.disable_enhanced_security,
             psk: identity.psk,
         };
@@ -558,6 +602,7 @@ impl Mib {
             ACTION_MIB_UPLOAD_NEXT => self.handle_mib_upload_next(request),
             ACTION_MIB_RESET => self.handle_mib_reset(request),
             ACTION_SYNCHRONIZE_TIME => self.handle_synchronize_time(request),
+            ACTION_TEST => self.handle_test(request),
             _ => Response::new(request, RESULT_COMMAND_NOT_SUPPORTED),
         }
     }
@@ -1213,6 +1258,27 @@ impl Mib {
         }
         self.pending_master_session_key = None;
         self.attribute_value_changes.clear();
+        self.test_results.clear();
+    }
+
+    pub fn set_transceiver(&mut self, diagnostics: TransceiverDiagnostics) {
+        self.transceiver = Some(diagnostics);
+        let rx_level = optical_power_attr_dbm(diagnostics.rx_power_raw).to_be_bytes().to_vec();
+        let tx_level = optical_power_attr_dbm(diagnostics.tx_power_raw).to_be_bytes().to_vec();
+        for map in [&mut self.entities, &mut self.autonomous_defaults] {
+            if let Some(ani) = map.get_mut(&(CLASS_ANI_G, 0x8001)) {
+                if let Some(attr) = ani.attributes.get_mut(&10) {
+                    attr.value.clone_from(&rx_level);
+                }
+                if let Some(attr) = ani.attributes.get_mut(&14) {
+                    attr.value.clone_from(&tx_level);
+                }
+            }
+        }
+    }
+
+    pub fn take_test_results(&mut self) -> Vec<TestResultNotification> {
+        std::mem::take(&mut self.test_results)
     }
 
     pub fn take_pending_master_session_key(&mut self) -> Option<[u8; 16]> {
@@ -1299,6 +1365,59 @@ impl Mib {
         self.upload_snapshot.clear();
         self.pending_master_session_key = None;
         self.attribute_value_changes.clear();
+        self.test_results.clear();
+        Response::new(request, RESULT_SUCCESS)
+    }
+
+    fn handle_test(&mut self, request: &Request<'_>) -> Response {
+        if request.class_id != CLASS_ANI_G {
+            return Response::new(request, RESULT_COMMAND_NOT_SUPPORTED);
+        }
+        if !self.entities.contains_key(&(request.class_id, request.entity_id)) {
+            return self.entity_error(request);
+        }
+        let Some(&test_type) = request.payload.first() else {
+            return Response::new(request, RESULT_PARAMETER_ERROR);
+        };
+        /*
+         * Match Realtek OEM omci_app + mib_Anig.so (anig_test_handler) and ITU-T G.988 9.2.1:
+         * - Acknowledge immediately with Test Response (result = 0).
+         * - Queue an asynchronous Test Result (action 0x1b, same TCI/class/entity/encoding)
+         *   carrying 15 bytes (five 3-byte TLVs) for self-test type 0x07:
+         *     0x01: power feed voltage (20 mV = SFF voltage_raw / 200)
+         *     0x03: received optical power (0.002 dBu = (dBm + 30) * 500, 2's complement)
+         *     0x05: mean optical launch power (0.002 dBu = (dBm + 30) * 500, 2's complement)
+         *     0x09: laser bias current (2 uA = SFF bias_raw)
+         *     0x0c: temperature (1/256 degC = SFF temperature_raw, 2's complement)
+         */
+        let mut payload = [0u8; ANI_G_TEST_RESULT_LEN];
+        if test_type == ANI_G_TEST_SELF {
+            if let Some(diag) = self.transceiver {
+                let voltage = diag.voltage_raw / 200;
+                let rx_dbu = optical_power_test_dbu(diag.rx_power_raw);
+                let tx_dbu = optical_power_test_dbu(diag.tx_power_raw);
+                let bias = diag.bias_raw;
+                let temperature = diag.temperature_raw as u16;
+
+                payload[0] = 0x01;
+                payload[1..3].copy_from_slice(&voltage.to_be_bytes());
+                payload[3] = 0x03;
+                payload[4..6].copy_from_slice(&rx_dbu.to_be_bytes());
+                payload[6] = 0x05;
+                payload[7..9].copy_from_slice(&tx_dbu.to_be_bytes());
+                payload[9] = 0x09;
+                payload[10..12].copy_from_slice(&bias.to_be_bytes());
+                payload[12] = 0x0c;
+                payload[13..15].copy_from_slice(&temperature.to_be_bytes());
+            }
+        }
+        self.test_results.push(TestResultNotification {
+            encoding: request.encoding,
+            tci: request.tci,
+            class_id: request.class_id,
+            entity_id: request.entity_id,
+            payload: payload.to_vec(),
+        });
         Response::new(request, RESULT_SUCCESS)
     }
 
@@ -2165,6 +2284,8 @@ mod tests {
             onu_serial: [0; 8],
             pending_master_session_key: None,
             attribute_value_changes: Vec::new(),
+            test_results: Vec::new(),
+            transceiver: None,
             enhanced_security: true,
             psk: Some([1; 16]),
         }
@@ -2489,6 +2610,7 @@ mod tests {
             assert!(class_rows.contains_key(&class_id.to_be_bytes().to_vec()));
         }
         assert!(message_rows.contains_key(&vec![ACTION_GET_CURRENT_DATA]));
+        assert!(message_rows.contains_key(&vec![ACTION_TEST]));
     }
 
     #[test]
@@ -3284,5 +3406,131 @@ mod tests {
         assert_eq!(td.attributes[&3].value, [0; 4]);
         assert_eq!(td.attributes[&4].value, [0; 4]);
         assert_eq!(td.attributes[&8].value, [0]);
+    }
+
+    #[test]
+    fn ani_g_test_reports_optical_supervision_tlv_and_updates_mib_levels() {
+        let mut mib = Mib::from_identity(&IdentityConfig::default());
+        // 43.9 degC -> 11238 (0x2be6), 3.30 V -> 33000 (165 * 20 mV = 0x00a5),
+        // 12.0 mA -> 6000 * 2 uA (0x1770), Tx +2.50 dBm -> 17783 * 0.1 uW,
+        // Rx -18.54 dBm -> 140 * 0.1 uW.
+        mib.set_transceiver(TransceiverDiagnostics {
+            temperature_raw: 11_238,
+            voltage_raw: 33_000,
+            bias_raw: 6_000,
+            tx_power_raw: 17_783,
+            rx_power_raw: 140,
+        });
+
+        let ani = &mib.entities[&(CLASS_ANI_G, 0x8001)];
+        let rx_attr = i16::from_be_bytes(ani.attributes[&10].value.as_slice().try_into().unwrap());
+        let tx_attr = i16::from_be_bytes(ani.attributes[&14].value.as_slice().try_into().unwrap());
+        assert_eq!(rx_attr, -9269); // -18.538 dBm in 0.002 dBm units
+        assert_eq!(tx_attr, 1250);  // +2.500 dBm in 0.002 dBm units
+
+        // Baseline TEST (type 0x52 -> action 0x12) with self-test 0x07, matching Huawei MA5800T.
+        let mut test_payload = [0u8; 32];
+        test_payload[0] = ANI_G_TEST_SELF;
+        let test_req = Request {
+            encoding: Encoding::Baseline,
+            tci: 0xb4d6,
+            message_type: 0x52,
+            action: ACTION_TEST,
+            class_id: CLASS_ANI_G,
+            entity_id: 0x8001,
+            attribute_mask: 0x0700,
+            payload: &test_payload,
+            content: &test_payload[2..],
+        };
+        let resp = mib.dispatch(&test_req);
+        assert_eq!(resp.result(), Some(RESULT_SUCCESS));
+        assert_eq!(resp.as_bytes()[0..8], [0xb4, 0xd6, 0x32, 0x0a, 0x01, 0x07, 0x80, 0x01]);
+        assert_eq!(resp.as_bytes()[8], RESULT_SUCCESS);
+
+        let notifications = mib.take_test_results();
+        assert_eq!(notifications.len(), 1);
+        let note = &notifications[0];
+        assert_eq!(note.encoding, Encoding::Baseline);
+        assert_eq!(note.tci, 0xb4d6);
+        assert_eq!(note.class_id, CLASS_ANI_G);
+        assert_eq!(note.entity_id, 0x8001);
+        assert_eq!(
+            note.payload,
+            vec![
+                0x01, 0x00, 0xa5, // voltage: 165 * 20 mV = 3.30 V
+                0x03, 0x16, 0x63, // rx power: (-18.5387 + 30) * 500 = 5731 (0x1663)
+                0x05, 0x3f, 0x7a, // tx power: (+2.5001 + 30) * 500 = 16250 (0x3f7a)
+                0x09, 0x17, 0x70, // bias: 6000 * 2 uA = 12.0 mA
+                0x0c, 0x2b, 0xe6, // temperature: 11238 / 256 = 43.90 degC
+            ]
+        );
+        let wire = Response::test_result(
+            note.encoding,
+            note.tci,
+            note.class_id,
+            note.entity_id,
+            &note.payload,
+        )
+        .unwrap();
+        assert_eq!(wire.as_bytes().len(), 44);
+        assert_eq!(wire.as_bytes()[0..8], [0xb4, 0xd6, 0x1b, 0x0a, 0x01, 0x07, 0x80, 0x01]);
+        assert_eq!(&wire.as_bytes()[8..23], note.payload.as_slice());
+        assert_eq!(wire.as_bytes()[42..44], [0x00, 0x28]);
+
+        // Extended TEST produces an 11-byte response and a 25-byte Test Result (len = 0x000f).
+        let ext_payload = [ANI_G_TEST_SELF];
+        let ext_req = Request {
+            encoding: Encoding::Extended,
+            tci: 0x1234,
+            message_type: 0x52,
+            action: ACTION_TEST,
+            class_id: CLASS_ANI_G,
+            entity_id: 0x8001,
+            attribute_mask: 0,
+            payload: &ext_payload,
+            content: &[],
+        };
+        let ext_resp = mib.dispatch(&ext_req);
+        assert_eq!(ext_resp.result(), Some(RESULT_SUCCESS));
+        assert_eq!(ext_resp.as_bytes(), &[0x12, 0x34, 0x32, 0x0b, 0x01, 0x07, 0x80, 0x01, 0x00, 0x01, 0x00]);
+        let ext_notes = mib.take_test_results();
+        assert_eq!(ext_notes.len(), 1);
+        let ext_wire = Response::test_result(
+            ext_notes[0].encoding,
+            ext_notes[0].tci,
+            ext_notes[0].class_id,
+            ext_notes[0].entity_id,
+            &ext_notes[0].payload,
+        )
+        .unwrap();
+        assert_eq!(ext_wire.as_bytes().len(), 25);
+        assert_eq!(&ext_wire.as_bytes()[0..10], &[0x12, 0x34, 0x1b, 0x0b, 0x01, 0x07, 0x80, 0x01, 0x00, 0x0f]);
+
+        // Unknown instance returns RESULT_UNKNOWN_INSTANCE without queuing a notification.
+        let bad_inst = Request {
+            entity_id: 0x8002,
+            ..test_req
+        };
+        assert_eq!(mib.dispatch(&bad_inst).result(), Some(RESULT_UNKNOWN_INSTANCE));
+        assert!(mib.take_test_results().is_empty());
+
+        // MIB Reset preserves the live transceiver optical levels on ANI-G.
+        let empty: [u8; 0] = [];
+        let reset = Request {
+            encoding: Encoding::Baseline,
+            tci: 1,
+            message_type: ACTION_MIB_RESET,
+            action: ACTION_MIB_RESET,
+            class_id: CLASS_ONU_DATA,
+            entity_id: 0,
+            attribute_mask: 0,
+            payload: &empty,
+            content: &empty,
+        };
+        assert_eq!(mib.dispatch(&reset).result(), Some(RESULT_SUCCESS));
+        assert_eq!(
+            mib.entities[&(CLASS_ANI_G, 0x8001)].attributes[&10].value,
+            (-9269i16).to_be_bytes()
+        );
     }
 }

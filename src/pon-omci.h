@@ -33,6 +33,9 @@ int rtl9617c_omci_session_key(struct omci_agent *agent, uint8_t *output);
 void rtl9617c_omci_key_complete(struct omci_agent *agent, bool installed);
 int rtl9617c_omci_notification(struct omci_agent *agent, uint8_t *output, size_t output_capacity);
 void rtl9617c_omci_epoch(struct omci_agent *agent);
+void rtl9617c_omci_set_transceiver(struct omci_agent *agent,
+	int16_t temperature_raw, uint16_t voltage_raw, uint16_t bias_raw,
+	uint16_t tx_power_raw, uint16_t rx_power_raw);
 bool rtl9617c_omci_take_mib_commit(struct omci_agent *agent);
 int rtl9617c_omci_dump_mib(const struct omci_agent *agent, uint8_t **output, size_t *output_length);
 void rtl9617c_omci_free_dump(uint8_t *output, size_t output_length);

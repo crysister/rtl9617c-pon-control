@@ -39,9 +39,12 @@
 #define PON_OMCI_TYPE_MIB_UPLOAD 0x0d
 #define PON_OMCI_TYPE_MIB_UPLOAD_NEXT 0x0e
 #define PON_OMCI_TYPE_AVC 0x11
+#define PON_OMCI_TYPE_TEST 0x12
 #define PON_OMCI_TYPE_GET_NEXT 0x1a
+#define PON_OMCI_TYPE_TEST_RESULT 0x1b
 #define PON_OMCI_TYPE_GET_CURRENT_DATA 0x1c
 #define PON_OMCI_TYPE_SET_TABLE 0x1d
+#define PON_OMCI_CLASS_ANI_G 263
 #define PON_OMCI_BASELINE_HEADER_BYTES 4
 #define PON_OMCI_EXTENDED_DEVICE_ID 0x0b
 #define PON_OMCI_CLASS332_SET_TYPE 0x08
@@ -369,7 +372,8 @@ static bool omci_response_has_result(unsigned int type)
 	       type != PON_OMCI_TYPE_GET_ALL_ALARMS_NEXT &&
 	       type != PON_OMCI_TYPE_MIB_UPLOAD &&
 	       type != PON_OMCI_TYPE_MIB_UPLOAD_NEXT &&
-	       type != PON_OMCI_TYPE_AVC;
+	       type != PON_OMCI_TYPE_AVC &&
+	       type != PON_OMCI_TYPE_TEST_RESULT;
 }
 
 static void log_omci_rx(const uint8_t *frame, size_t length, unsigned int type, unsigned int tid)
@@ -383,10 +387,66 @@ static void log_omci_rx(const uint8_t *frame, size_t length, unsigned int type, 
 
 		syslog(LOG_INFO, "OMCI rx type=0x%02x tid=0x%04x class=%u inst=0x%04x mask=0x%04x len=%zu",
 		       type, tid, class_id, entity_id, mask, length);
+	} else if (type == PON_OMCI_TYPE_TEST && length > offset) {
+		syslog(LOG_INFO, "OMCI rx type=0x%02x tid=0x%04x class=%u inst=0x%04x test=0x%02x len=%zu",
+		       type, tid, class_id, entity_id, (unsigned int)frame[offset], length);
 	} else {
 		syslog(LOG_INFO, "OMCI rx type=0x%02x tid=0x%04x class=%u inst=0x%04x len=%zu",
 		       type, tid, class_id, entity_id, length);
 	}
+}
+
+struct omci_transceiver_cache {
+	uint16_t last_tx_power_raw;
+	uint16_t last_bias_raw;
+};
+
+static void refresh_transceiver_diagnostics(struct omci_agent *agent,
+	struct omci_transceiver_cache *cache, bool retry_burst)
+{
+	unsigned int attempts = retry_burst ? 3U : 1U;
+	int temperature = 0;
+	unsigned int voltage = 0, bias = 0, tx_power = 0, rx_power = 0;
+	bool valid = false;
+
+	for (unsigned int attempt = 0; attempt < attempts; attempt++) {
+		FILE *file = fopen(PON_SYSFS "transceiver", "r");
+		int t;
+		unsigned int v, b, tx, rx;
+
+		if (!file)
+			break;
+		if (fscanf(file, "temperature_raw=%d voltage_raw=%u bias_raw=%u tx_power_raw=%u rx_power_raw=%u",
+			   &t, &v, &b, &tx, &rx) == 5) {
+			temperature = t;
+			voltage = v > 0xffffU ? 0xffffU : v;
+			bias = b > 0xffffU ? 0xffffU : b;
+			tx_power = tx > 0xffffU ? 0xffffU : tx;
+			rx_power = rx > 0xffffU ? 0xffffU : rx;
+			valid = true;
+			fclose(file);
+			if (tx_power > 0 || attempt + 1 >= attempts)
+				break;
+			struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000L};
+			nanosleep(&pause, NULL);
+			continue;
+		}
+		fclose(file);
+		break;
+	}
+	if (!valid)
+		return;
+	if (tx_power > 0)
+		cache->last_tx_power_raw = (uint16_t)tx_power;
+	else if (cache->last_tx_power_raw > 0)
+		tx_power = cache->last_tx_power_raw;
+	if (bias > 0)
+		cache->last_bias_raw = (uint16_t)bias;
+	else if (cache->last_bias_raw > 0)
+		bias = cache->last_bias_raw;
+	rtl9617c_omci_set_transceiver(agent, (int16_t)temperature,
+		(uint16_t)voltage, (uint16_t)bias,
+		(uint16_t)tx_power, (uint16_t)rx_power);
 }
 
 static void log_omci_tx(const uint8_t *frame, size_t length, unsigned int type, unsigned int tid)
@@ -783,6 +843,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "OMCI agent allocation failed\n");
 		return 1;
 	}
+	struct omci_transceiver_cache transceiver_cache = {};
+	refresh_transceiver_diagnostics(agent, &transceiver_cache, false);
 	fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(ETH_P_ALL));
 	if (fd < 0) { perror("OMCI socket"); rtl9617c_omci_free(agent); return 1; }
 	address.sll_ifindex = if_nametoindex(PON_OMCI_INTERFACE);
@@ -805,6 +867,8 @@ int main(int argc, char **argv)
 
 		if (session != previous_session) {
 			rtl9617c_omci_epoch(agent);
+			transceiver_cache = (struct omci_transceiver_cache){};
+			refresh_transceiver_diagnostics(agent, &transceiver_cache, false);
 			snprintf(detail, sizeof(detail), "session=%llu", session);
 			pon_event_append(mode, "omci_session", detail);
 			previous_session = session;
@@ -850,6 +914,11 @@ int main(int argc, char **argv)
 		default:
 			break;
 		}
+		unsigned int rx_class = omci_class_id(input, (size_t)rx_length);
+		if (rx_class == PON_OMCI_CLASS_ANI_G ||
+		    observation.last_rx_type == PON_OMCI_TYPE_MIB_UPLOAD)
+			refresh_transceiver_diagnostics(agent, &transceiver_cache,
+				rx_class == PON_OMCI_CLASS_ANI_G);
 		uint8_t broadcast[PON_OMCI_BROADCAST_BYTES];
 		unsigned int mask_offset = (rx_length >= PON_OMCI_BASELINE_HEADER_BYTES &&
 			input[3] == PON_OMCI_EXTENDED_DEVICE_ID) ?

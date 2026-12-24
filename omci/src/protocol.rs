@@ -17,6 +17,7 @@ pub const BASELINE_GET_VALUE_CAPACITY: usize = 25;
 // ITU-T G.988 A.3.26: Baseline Get-Next carries up to 29B of table data in bytes 11..40.
 pub const BASELINE_GET_NEXT_VALUE_CAPACITY: usize = 29;
 pub const BASELINE_AVC_VALUE_CAPACITY: usize = 30;
+pub const BASELINE_TEST_RESULT_CAPACITY: usize = 32;
 pub const BASELINE_UPLOAD_VALUE_CAPACITY: usize = 26;
 pub const EXTENDED_GET_VALUE_CAPACITY: usize = EXTENDED_MAX_PDU_LEN - EXTENDED_HEADER_LEN - 7;
 pub const EXTENDED_GET_NEXT_VALUE_CAPACITY: usize = EXTENDED_MAX_PDU_LEN - EXTENDED_HEADER_LEN - 3;
@@ -39,11 +40,13 @@ pub const ACTION_GET_ALL_ALARMS_NEXT: u8 = 0x0c;
 pub const ACTION_MIB_UPLOAD: u8 = 0x0d;
 pub const ACTION_MIB_UPLOAD_NEXT: u8 = 0x0e;
 pub const ACTION_MIB_RESET: u8 = 0x0f;
+pub const ACTION_ATTRIBUTE_VALUE_CHANGE: u8 = 0x11;
+pub const ACTION_TEST: u8 = 0x12;
 pub const ACTION_SYNCHRONIZE_TIME: u8 = 0x18;
 pub const ACTION_GET_NEXT: u8 = 0x1a;
+pub const ACTION_TEST_RESULT: u8 = 0x1b;
 pub const ACTION_GET_CURRENT_DATA: u8 = 0x1c;
 pub const ACTION_SET_TABLE: u8 = 0x1d;
-pub const ACTION_ATTRIBUTE_VALUE_CHANGE: u8 = 0x11;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
@@ -201,6 +204,51 @@ impl Response {
             bytes,
             result: None,
         })
+    }
+
+    pub fn test_result(
+        encoding: Encoding,
+        tci: u16,
+        class_id: u16,
+        entity_id: u16,
+        payload: &[u8],
+    ) -> Result<Self, &'static str> {
+        match encoding {
+            Encoding::Baseline => {
+                if payload.len() > BASELINE_TEST_RESULT_CAPACITY {
+                    return Err("Test-result payload exceeds baseline capacity");
+                }
+                let mut bytes = vec![0u8; BASELINE_LEN];
+                bytes[0..2].copy_from_slice(&tci.to_be_bytes());
+                bytes[2] = ACTION_TEST_RESULT;
+                bytes[3] = DEVICE_ID_BASELINE;
+                bytes[4..6].copy_from_slice(&class_id.to_be_bytes());
+                bytes[6..8].copy_from_slice(&entity_id.to_be_bytes());
+                bytes[8..8 + payload.len()].copy_from_slice(payload);
+                bytes[42..44].copy_from_slice(&0x0028u16.to_be_bytes());
+                Ok(Self {
+                    bytes,
+                    result: None,
+                })
+            }
+            Encoding::Extended => {
+                if EXTENDED_HEADER_LEN + payload.len() > EXTENDED_MAX_PDU_LEN {
+                    return Err("Test-result payload exceeds extended capacity");
+                }
+                let mut bytes = Writer::with_capacity(EXTENDED_HEADER_LEN + payload.len());
+                bytes.be16(tci);
+                bytes.u8(ACTION_TEST_RESULT);
+                bytes.u8(DEVICE_ID_EXTENDED);
+                bytes.be16(class_id);
+                bytes.be16(entity_id);
+                bytes.be16(payload.len() as u16);
+                bytes.bytes(payload);
+                Ok(Self {
+                    bytes: bytes.into_vec(),
+                    result: None,
+                })
+            }
+        }
     }
 
     pub fn new(request: &Request<'_>, result: u8) -> Self {

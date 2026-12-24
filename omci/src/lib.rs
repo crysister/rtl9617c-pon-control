@@ -86,6 +86,25 @@ pub unsafe extern "C" fn rtl9617c_omci_epoch(agent: *mut Agent) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn rtl9617c_omci_set_transceiver(
+    agent: *mut Agent,
+    temperature_raw: i16,
+    voltage_raw: u16,
+    bias_raw: u16,
+    tx_power_raw: u16,
+    rx_power_raw: u16,
+) {
+    let Some(agent) = agent.as_mut() else { return };
+    agent.mib.set_transceiver(mib::TransceiverDiagnostics {
+        temperature_raw,
+        voltage_raw,
+        bias_raw,
+        tx_power_raw,
+        rx_power_raw,
+    });
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rtl9617c_omci_led_auth(agent: *const Agent) -> u8 {
     agent.as_ref().map_or(0, |agent| agent.led_auth)
 }
@@ -149,8 +168,17 @@ pub unsafe extern "C" fn rtl9617c_omci_dispatch(
         let response = Response::new(&request, protocol::RESULT_PROCESSING_ERROR);
         return copy_output(response.as_bytes(), output, output_capacity);
     }
-    let response = if let Some((_, response)) = agent.cache.iter().find(|(key, _)| key == data) {
-        response.clone()
+    let cached = if request.action != protocol::ACTION_TEST {
+        agent
+            .cache
+            .iter()
+            .find(|(key, _)| key == data)
+            .map(|(_, response)| response.clone())
+    } else {
+        None
+    };
+    let response = if let Some(response) = cached {
+        response
     } else {
         let response = if matches!(request.action, protocol::ACTION_CREATE | protocol::ACTION_DELETE |
             protocol::ACTION_SET | protocol::ACTION_SET_TABLE | protocol::ACTION_MIB_RESET) {
@@ -179,8 +207,10 @@ pub unsafe extern "C" fn rtl9617c_omci_dispatch(
             agent.cache.clear();
             agent.notifications.clear();
         }
-        if agent.cache.len() >= 32 { agent.cache.pop_front(); }
-        agent.cache.push_back((data.to_vec(), response.clone()));
+        if request.action != protocol::ACTION_TEST {
+            if agent.cache.len() >= 32 { agent.cache.pop_front(); }
+            agent.cache.push_back((data.to_vec(), response.clone()));
+        }
         response
     };
     copy_output(response.as_bytes(), output, output_capacity)
@@ -326,6 +356,17 @@ pub unsafe extern "C" fn rtl9617c_omci_notification(
     for change in agent.mib.take_attribute_value_changes() {
         if let Ok(response) = Response::attribute_value_change(0, change.class_id,
             change.entity_id, change.attribute_mask, &change.value) {
+            agent.notifications.push_back(response.as_bytes().to_vec());
+        }
+    }
+    for test in agent.mib.take_test_results() {
+        if let Ok(response) = Response::test_result(
+            test.encoding,
+            test.tci,
+            test.class_id,
+            test.entity_id,
+            &test.payload,
+        ) {
             agent.notifications.push_back(response.as_bytes().to_vec());
         }
     }
@@ -820,6 +861,87 @@ mod tests {
         assert_eq!(s_tiny, "43,85");
 
         let _ = &mut identity;
+        unsafe { rtl9617c_omci_free(agent) };
+    }
+
+    #[test]
+    fn ani_g_test_ffi_emits_response_and_test_result_on_every_attempt() {
+        let identity = Identity {
+            serial: *b"HWTC1234",
+            vendor: *b"HWTC",
+            equipment: [0; 20],
+            hardware: [0; 14],
+            software: [0; 14],
+            loid: [0; 24],
+            password: [0; 12],
+            operator: [0; 4],
+            psk: [0; 16],
+            has_psk: 0,
+            omcc_version: 0xb0,
+            disable_enhanced_security: 0,
+        };
+        let agent = unsafe { rtl9617c_omci_new(&identity as *const Identity) };
+        assert!(!agent.is_null());
+
+        unsafe { rtl9617c_omci_set_transceiver(agent, 11_238, 33_000, 6_000, 0, 140) };
+
+        let mut test_frame = [0u8; protocol::BASELINE_LEN];
+        test_frame[0..2].copy_from_slice(&0xb4d6u16.to_be_bytes());
+        test_frame[2] = 0x52; // AR=1, ACTION_TEST (0x12)
+        test_frame[3] = protocol::DEVICE_ID_BASELINE;
+        test_frame[4..6].copy_from_slice(&schema::CLASS_ANI_G.to_be_bytes());
+        test_frame[6..8].copy_from_slice(&0x8001u16.to_be_bytes());
+        test_frame[8] = 0x07;
+        test_frame[42..44].copy_from_slice(&0x0028u16.to_be_bytes());
+
+        unsafe extern "C" fn ok_apply(_ctx: *mut std::ffi::c_void, _p: *const u8, _l: usize) -> i32 {
+            0
+        }
+
+        // Attempt 1 (tx_power_raw = 0 -> TLV 0x05 reports 0x0000).
+        let mut out = [0u8; 64];
+        let mut backend_result = 0;
+        let rc = unsafe {
+            rtl9617c_omci_dispatch_apply(
+                agent,
+                test_frame.as_ptr(),
+                test_frame.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut backend_result,
+                Some(ok_apply),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 44);
+        assert_eq!(&out[0..9], &[0xb4, 0xd6, 0x32, 0x0a, 0x01, 0x07, 0x80, 0x01, 0x00]);
+
+        let mut note = [0u8; 64];
+        let nrc = unsafe { rtl9617c_omci_notification(agent, note.as_mut_ptr(), note.len()) };
+        assert_eq!(nrc, 44);
+        assert_eq!(&note[0..8], &[0xb4, 0xd6, 0x1b, 0x0a, 0x01, 0x07, 0x80, 0x01]);
+        assert_eq!(&note[14..17], &[0x05, 0x00, 0x00]);
+
+        // Retransmission with identical frame after TX burst power becomes non-zero must not
+        // return a cached response without a fresh Test Result notification.
+        unsafe { rtl9617c_omci_set_transceiver(agent, 11_238, 33_000, 6_000, 17_783, 140) };
+        let rc2 = unsafe {
+            rtl9617c_omci_dispatch_apply(
+                agent,
+                test_frame.as_ptr(),
+                test_frame.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut backend_result,
+                Some(ok_apply),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc2, 44);
+        let nrc2 = unsafe { rtl9617c_omci_notification(agent, note.as_mut_ptr(), note.len()) };
+        assert_eq!(nrc2, 44);
+        assert_eq!(&note[14..17], &[0x05, 0x3f, 0x7a]);
+
         unsafe { rtl9617c_omci_free(agent) };
     }
 }
