@@ -42,7 +42,7 @@ pub fn authentication_result(
     identity: &[u8; 8],
     olt_first: bool,
 ) -> Option<[u8; 16]> {
-    if olt_challenges.is_empty() || onu_challenges.len() != 1 {
+    if olt_challenges.is_empty() || onu_challenges.is_empty() {
         return None;
     }
 
@@ -51,7 +51,9 @@ pub fn authentication_result(
      * selects challenge concatenation order: OLT|ONU for the ONU result and
      * ONU|OLT for OLT verification. Selected crypto 1 is AES-CMAC-128.
      */
-    let mut message = Vec::with_capacity(1 + olt_challenges.len() * 32 + identity.len());
+    let mut message = Vec::with_capacity(
+        1 + (olt_challenges.len() + onu_challenges.len()) * 16 + identity.len(),
+    );
     message.push(1);
     if olt_first {
         append_challenges(&mut message, olt_challenges);
@@ -87,10 +89,12 @@ fn session_value(
     identity: &[u8],
     onu_first: bool,
 ) -> Option<[u8; 16]> {
-    if olt_challenges.is_empty() || onu_challenges.len() != 1 {
+    if olt_challenges.is_empty() || onu_challenges.is_empty() {
         return None;
     }
-    let mut message = Vec::with_capacity(olt_challenges.len() * 32 + identity.len());
+    let mut message = Vec::with_capacity(
+        (olt_challenges.len() + onu_challenges.len()) * 16 + identity.len(),
+    );
     if onu_first {
         append_challenges(&mut message, onu_challenges);
         append_challenges(&mut message, olt_challenges);

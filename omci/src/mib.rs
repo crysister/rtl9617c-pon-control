@@ -27,6 +27,8 @@ const TOTAL_GEM_PORT_COUNT: u16 = 248;
 const VEIP_ENTITY: u16 = 0x0a01;
 // G.988 9.1.2: advertise N:1, 1:M, 1:P, N:M, 1:MP, N:MP, and N:P connectivity modes.
 const ONU2_G_CONNECTIVITY_CAPABILITY: u16 = 0x007f;
+// Realtek OEM mib_EnhancedSecCtl.so generates 3 x 16 = 48 bytes in Attr 5.
+const ENHANCED_SECURITY_ONU_CHALLENGE_ROWS: usize = 3;
 // G.988 9.2.1: ANI-G defaults when DDM telemetry is not wired into OMCI.
 const ANI_G_GEM_BLOCK_LENGTH: u16 = 48;
 const ANI_G_OPTICAL_UNSUPPORTED: u16 = 0x8000;
@@ -1051,24 +1053,36 @@ impl Mib {
 
     fn enhanced_security_step1(&mut self) -> Result<(), ()> {
         /*
-         * Match Realtek OEM omci_app (gInfo.psk in .bss): when no explicit PSK
-         * is configured, fall back to an all-zero 16-byte PSK instead of
-         * failing SET attr 3 with RESULT_ATTRIBUTE_FAILED (9).
+         * Match Realtek OEM omci_app (mib_EnhancedSecCtl.so):
+         * 1) Populate Attr 5 (ONU random challenge table) with 3 x 16 = 48 bytes,
+         *    matching Huawei MA5800T's 3-row OLT random challenge table.
+         * 2) When no non-zero PSK is configured (unset or explicit all-zero),
+         *    return 16 zero bytes in Attr 6 (ONU authentication result table)
+         *    instead of failing SET attr 3 with error 9 or returning a non-zero
+         *    AES-CMAC([0; 16], ...) digest.
          */
         let psk = self.psk.unwrap_or([0u8; 16]);
-        let mut random = [0u8; 16];
-        security::fill_random(&mut random).map_err(|_| ())?;
-        let onu_challenges = vec![random];
-        let authentication_result = match self.enhanced_security_challenges(2, true) {
-            Ok(olt_challenges) => security::authentication_result(
-                &psk,
-                &olt_challenges,
-                &onu_challenges,
-                &[0; 8],
-                true,
-            )
-            .ok_or(())?,
-            Err(()) => [0u8; 16],
+        let psk_configured = psk != [0u8; 16];
+        let mut onu_challenges = Vec::with_capacity(ENHANCED_SECURITY_ONU_CHALLENGE_ROWS);
+        for _ in 0..ENHANCED_SECURITY_ONU_CHALLENGE_ROWS {
+            let mut random = [0u8; 16];
+            security::fill_random(&mut random).map_err(|_| ())?;
+            onu_challenges.push(random);
+        }
+        let authentication_result = if psk_configured {
+            match self.enhanced_security_challenges(2, true) {
+                Ok(olt_challenges) => security::authentication_result(
+                    &psk,
+                    &olt_challenges,
+                    &onu_challenges,
+                    &[0; 8],
+                    true,
+                )
+                .ok_or(())?,
+                Err(()) => [0u8; 16],
+            }
+        } else {
+            [0u8; 16]
         };
 
         let entity = self
@@ -2817,9 +2831,7 @@ mod tests {
         identity.psk = Some(psk);
         let mut mib = Mib::from_identity(&identity);
 
-        let olt_challenge = [0x55u8; 16];
-        let mut row = vec![1u8];
-        row.extend_from_slice(&olt_challenge);
+        let olt_challenges = [[0x55u8; 16], [0x66u8; 16], [0x77u8; 16]];
         let set_olt = Request {
             encoding: crate::protocol::Encoding::Baseline,
             tci: 1,
@@ -2828,10 +2840,19 @@ mod tests {
             class_id: CLASS_ENHANCED_SECURITY_CONTROL,
             entity_id: 0,
             attribute_mask: attribute_bit(2).unwrap(),
-            payload: &row,
-            content: &row,
+            payload: &[],
+            content: &[],
         };
-        assert_eq!(mib.dispatch(&set_olt).result(), Some(RESULT_SUCCESS));
+        for (idx, challenge) in olt_challenges.iter().enumerate() {
+            let mut row = vec![(idx + 1) as u8];
+            row.extend_from_slice(challenge);
+            let frame = Request {
+                payload: &row,
+                content: &row,
+                ..set_olt
+            };
+            assert_eq!(mib.dispatch(&frame).result(), Some(RESULT_SUCCESS));
+        }
 
         let one = [1u8];
         let trigger1 = Request {
@@ -2841,16 +2862,24 @@ mod tests {
             ..set_olt
         };
         assert_eq!(mib.dispatch(&trigger1).result(), Some(RESULT_SUCCESS));
-        let onu_challenge: [u8; 16] = mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)]
-            .attributes[&5]
-            .table_rows[&vec![1]]
-            .as_slice()
-            .try_into()
-            .unwrap();
+        let onu_challenges = mib.enhanced_security_challenges(5, false).unwrap();
+        assert_eq!(onu_challenges.len(), ENHANCED_SECURITY_ONU_CHALLENGE_ROWS);
+        let expected_onu_res = security::authentication_result(
+            &psk,
+            &olt_challenges,
+            &onu_challenges,
+            &[0; 8],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&6].table_rows[&vec![1]],
+            expected_onu_res
+        );
         let expected_tag = security::authentication_result(
             &psk,
-            &[olt_challenge],
-            &[onu_challenge],
+            &olt_challenges,
+            &onu_challenges,
             &mib.onu_serial,
             false,
         )
@@ -2902,7 +2931,7 @@ mod tests {
 
         // Step 1 without prior attr 2 still succeeds (no RESULT_ATTRIBUTE_FAILED = 9).
         let bare_trigger1 = Request {
-            encoding: crate::protocol::Encoding::Extended,
+            encoding: crate::protocol::Encoding::Baseline,
             tci: 1,
             message_type: ACTION_SET,
             action: ACTION_SET,
@@ -2914,12 +2943,24 @@ mod tests {
         };
         assert_eq!(mib.dispatch(&bare_trigger1).result(), Some(RESULT_SUCCESS));
         assert_eq!(
+            mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&5]
+                .table_rows
+                .len(),
+            ENHANCED_SECURITY_ONU_CHALLENGE_ROWS
+        );
+        assert_eq!(
             mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&6].table_rows[&vec![1]],
             [0u8; 16]
         );
-        assert_eq!(mib.take_attribute_value_changes().len(), 2);
+        let avcs = mib.take_attribute_value_changes();
+        assert_eq!(avcs.len(), 2);
+        assert_eq!(avcs[0].attribute_mask, attribute_bit(5).unwrap());
+        assert_eq!(avcs[0].value, 48u32.to_be_bytes());
+        assert_eq!(avcs[1].attribute_mask, attribute_bit(6).unwrap());
+        assert_eq!(avcs[1].value, 16u32.to_be_bytes());
 
-        // Step 1 with OLT challenge computes real CMAC using default all-zero PSK.
+        // Step 1 with OLT challenge and unset PSK returns 48B Attr 5 and all-zero 16B Attr 6
+        // (matching Realtek OEM mib_EnhancedSecCtl.so), paginated across Baseline Get/Get-Next.
         let olt_challenge = [0x33u8; 16];
         let mut olt_row = vec![1u8];
         olt_row.extend_from_slice(&olt_challenge);
@@ -2933,23 +2974,61 @@ mod tests {
         assert_eq!(mib.dispatch(&bare_trigger1).result(), Some(RESULT_SUCCESS));
         assert_eq!(mib.take_attribute_value_changes().len(), 2);
 
-        let onu_challenge: [u8; 16] = mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)]
-            .attributes[&5]
-            .table_rows[&vec![1]]
-            .as_slice()
-            .try_into()
-            .unwrap();
-        let expected_onu_res = security::authentication_result(
-            &zero_psk,
-            &[olt_challenge],
-            &[onu_challenge],
-            &[0; 8],
-            true,
-        )
-        .unwrap();
+        let onu_challenges = mib.enhanced_security_challenges(5, false).unwrap();
+        assert_eq!(onu_challenges.len(), ENHANCED_SECURITY_ONU_CHALLENGE_ROWS);
         assert_eq!(
             mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&6].table_rows[&vec![1]],
-            expected_onu_res
+            [0u8; 16]
+        );
+
+        let empty: [u8; 0] = [];
+        let get_attr5 = Request {
+            message_type: ACTION_GET,
+            action: ACTION_GET,
+            attribute_mask: attribute_bit(5).unwrap(),
+            payload: &empty,
+            content: &empty,
+            ..bare_trigger1
+        };
+        let get_attr5_resp = mib.dispatch(&get_attr5);
+        assert_eq!(get_attr5_resp.result(), Some(RESULT_SUCCESS));
+        assert_eq!(&get_attr5_resp.as_bytes()[11..15], &48u32.to_be_bytes());
+
+        let seq0 = 0u16.to_be_bytes();
+        let seq1 = 1u16.to_be_bytes();
+        let next0 = mib.dispatch(&Request {
+            message_type: ACTION_GET_NEXT,
+            action: ACTION_GET_NEXT,
+            attribute_mask: attribute_bit(5).unwrap(),
+            payload: &seq0,
+            content: &seq0,
+            ..bare_trigger1
+        });
+        let next1 = mib.dispatch(&Request {
+            message_type: ACTION_GET_NEXT,
+            action: ACTION_GET_NEXT,
+            attribute_mask: attribute_bit(5).unwrap(),
+            payload: &seq1,
+            content: &seq1,
+            ..bare_trigger1
+        });
+        assert_eq!(next0.result(), Some(RESULT_SUCCESS));
+        assert_eq!(next1.result(), Some(RESULT_SUCCESS));
+        let mut reassembled = Vec::new();
+        reassembled.extend_from_slice(&next0.as_bytes()[11..40]);
+        reassembled.extend_from_slice(&next1.as_bytes()[11..30]);
+        let expected_chal_bytes: Vec<u8> = onu_challenges.iter().flatten().copied().collect();
+        assert_eq!(reassembled, expected_chal_bytes);
+
+        // Explicit all-zero PSK matches unset PSK (Attr 6 remains 16 zero bytes).
+        let mut zero_id = IdentityConfig::default();
+        zero_id.psk = Some(zero_psk);
+        let mut zero_mib = Mib::from_identity(&zero_id);
+        assert_eq!(zero_mib.dispatch(&set_olt).result(), Some(RESULT_SUCCESS));
+        assert_eq!(zero_mib.dispatch(&bare_trigger1).result(), Some(RESULT_SUCCESS));
+        assert_eq!(
+            zero_mib.entities[&(CLASS_ENHANCED_SECURITY_CONTROL, 0)].attributes[&6].table_rows[&vec![1]],
+            [0u8; 16]
         );
 
         // Step 2 with mismatched OLT tag succeeds with state=4 and preserves MSK.
@@ -2979,7 +3058,7 @@ mod tests {
         let expected_olt_res = security::authentication_result(
             &zero_psk,
             &[olt_challenge],
-            &[onu_challenge],
+            &onu_challenges,
             &mib.onu_serial,
             false,
         )
