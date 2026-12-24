@@ -85,6 +85,36 @@ pub unsafe extern "C" fn rtl9617c_omci_epoch(agent: *mut Agent) {
     agent.mib.reset_security_session();
 }
 
+/// Update ANI-G optical power attributes from BOSA raw values.
+///
+/// Returns 1 when the MIB changed, 0 when unchanged, and -EINVAL when the
+/// agent pointer is null.  Read-only response caches are discarded when the
+/// value changes; cached mutating requests remain to preserve SET idempotency.
+#[no_mangle]
+pub unsafe extern "C" fn rtl9617c_omci_update_optical(
+    agent: *mut Agent,
+    rx_raw: u16,
+    tx_raw: u16,
+) -> i32 {
+    let Some(agent) = agent.as_mut() else { return -22 };
+    if !agent.mib.update_optical_power(rx_raw, tx_raw) {
+        return 0;
+    }
+    agent.cache.retain(|(data, _)| {
+        Request::parse(data).map_or(true, |request| {
+            matches!(
+                request.action,
+                protocol::ACTION_CREATE
+                    | protocol::ACTION_DELETE
+                    | protocol::ACTION_SET
+                    | protocol::ACTION_SET_TABLE
+                    | protocol::ACTION_MIB_RESET
+            )
+        })
+    });
+    1
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rtl9617c_omci_led_auth(agent: *const Agent) -> u8 {
     agent.as_ref().map_or(0, |agent| agent.led_auth)
@@ -820,6 +850,53 @@ mod tests {
         assert_eq!(s_tiny, "43,85");
 
         let _ = &mut identity;
+        unsafe { rtl9617c_omci_free(agent) };
+    }
+
+    #[test]
+    fn optical_power_updates_ani_g_and_invalidates_get_cache() {
+        fn get_ani_g(agent: *mut Agent) -> [u8; protocol::BASELINE_LEN] {
+            let mut request = [0u8; protocol::BASELINE_LEN];
+            request[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+            request[2] = protocol::ACTION_GET;
+            request[3] = protocol::DEVICE_ID_BASELINE;
+            request[4..6].copy_from_slice(&schema::CLASS_ANI_G.to_be_bytes());
+            request[6..8].copy_from_slice(&0x8001u16.to_be_bytes());
+            request[8..10].copy_from_slice(&0x0044u16.to_be_bytes());
+            let mut response = [0u8; protocol::BASELINE_LEN];
+            let length = unsafe {
+                rtl9617c_omci_dispatch(
+                    agent,
+                    request.as_ptr(),
+                    request.len(),
+                    response.as_mut_ptr(),
+                    response.len(),
+                    0,
+                )
+            };
+            assert_eq!(length, protocol::BASELINE_LEN as i32);
+            response
+        }
+
+        let identity = test_identity();
+        let agent = unsafe { rtl9617c_omci_new(&identity) };
+        assert!(!agent.is_null());
+
+        let first = get_ani_g(agent);
+        assert_eq!(&first[11..13], &0x8000u16.to_be_bytes());
+        assert_eq!(&first[13..15], &0x8000u16.to_be_bytes());
+
+        assert_eq!(unsafe { rtl9617c_omci_update_optical(agent, 144, 5651) }, 1);
+        let second = get_ani_g(agent);
+        assert_eq!(&second[11..13], &0xdc08u16.to_be_bytes());
+        assert_eq!(&second[13..15], &0xfb29u16.to_be_bytes());
+
+        assert_eq!(unsafe { rtl9617c_omci_update_optical(agent, 144, 5651) }, 0);
+        assert_eq!(unsafe { rtl9617c_omci_update_optical(agent, 0, 0) }, 1);
+        let unavailable = get_ani_g(agent);
+        assert_eq!(&unavailable[11..13], &0x8000u16.to_be_bytes());
+        assert_eq!(&unavailable[13..15], &0x8000u16.to_be_bytes());
+
         unsafe { rtl9617c_omci_free(agent) };
     }
 }

@@ -29,10 +29,41 @@ const VEIP_ENTITY: u16 = 0x0a01;
 const ONU2_G_CONNECTIVITY_CAPABILITY: u16 = 0x007f;
 // Realtek OEM mib_EnhancedSecCtl.so generates 3 x 16 = 48 bytes in Attr 5.
 const ENHANCED_SECURITY_ONU_CHALLENGE_ROWS: usize = 3;
-// G.988 9.2.1: ANI-G defaults when DDM telemetry is not wired into OMCI.
+// G.988 9.2.1: ANI-G optical power defaults when DDM telemetry is unavailable.
 const ANI_G_GEM_BLOCK_LENGTH: u16 = 48;
 const ANI_G_OPTICAL_UNSUPPORTED: u16 = 0x8000;
 const ANI_G_RESPONSE_TIME_NS: u16 = 35_000;
+const OPTICAL_POWER_STEP_DBM: f64 = 0.002;
+
+fn optical_power_omci(raw: u16) -> u16 {
+    if raw == 0 {
+        return ANI_G_OPTICAL_UNSUPPORTED;
+    }
+    // Match the OEM conversion (raw / 10000 = mW), then encode in the
+    // G.988 signed 0.002 dBm representation.
+    let dbm = 10.0 * (f64::from(raw) * 0.0001).log10();
+    let encoded = (dbm / OPTICAL_POWER_STEP_DBM).round();
+    if !encoded.is_finite() || encoded < i16::MIN as f64 || encoded > i16::MAX as f64 {
+        ANI_G_OPTICAL_UNSUPPORTED
+    } else {
+        (encoded as i16) as u16
+    }
+}
+
+fn set_optical_power_attributes(entity: &mut ManagedEntity, rx: u16, tx: u16) -> bool {
+    let mut changed = false;
+    for (index, value) in [(10, rx), (14, tx)] {
+        let Some(attribute) = entity.attributes.get_mut(&index) else {
+            continue;
+        };
+        let bytes = value.to_be_bytes().to_vec();
+        if attribute.value != bytes {
+            attribute.value = bytes;
+            changed = true;
+        }
+    }
+    changed
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttributeValueChange {
@@ -1225,6 +1256,20 @@ impl Mib {
 
     pub fn take_attribute_value_changes(&mut self) -> Vec<AttributeValueChange> {
         std::mem::take(&mut self.attribute_value_changes)
+    }
+
+    /// Update the ANI-G optical power attributes from BOSA raw ADC values.
+    ///
+    /// The driver raw values use the OEM 1/10000 mW scale.  G.988 class 263
+    /// attributes 10 (receive) and 14 (transmit) use signed 16-bit values in
+    /// 0.002 dBm units, with 0x8000 denoting an unavailable reading.
+    pub fn update_optical_power(&mut self, rx_raw: u16, tx_raw: u16) -> bool {
+        let rx = optical_power_omci(rx_raw);
+        let tx = optical_power_omci(tx_raw);
+        let Some(entity) = self.entities.get_mut(&(CLASS_ANI_G, 0x8001)) else {
+            return false;
+        };
+        set_optical_power_attributes(entity, rx, tx)
     }
 
     fn handle_set_table(&mut self, request: &Request<'_>) -> Response {

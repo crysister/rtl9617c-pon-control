@@ -282,6 +282,21 @@ static void read_attribute(const char *name, char *output, size_t capacity)
 	read_path(path, output, capacity);
 }
 
+static void refresh_optical_power(struct omci_agent *agent)
+{
+	char transceiver[256];
+	unsigned int rx_power = 0, tx_power = 0;
+
+	read_attribute("transceiver", transceiver, sizeof(transceiver));
+	if (sscanf(transceiver,
+		   "temperature_raw=%*d voltage_raw=%*u bias_raw=%*u tx_power_raw=%u rx_power_raw=%u",
+		   &tx_power, &rx_power) != 2 || rx_power > UINT16_MAX || tx_power > UINT16_MAX) {
+		rx_power = 0;
+		tx_power = 0;
+	}
+	rtl9617c_omci_update_optical(agent, (uint16_t)rx_power, (uint16_t)tx_power);
+}
+
 /* Find "key=value" in a space-separated driver line.  Empty means absent;
  * callers emit null rather than a zero that could be mistaken for healthy. */
 static bool attribute_token(const char *text, const char *key, char *output, size_t capacity)
@@ -865,6 +880,7 @@ int main(int argc, char **argv)
 			backend_result = put_file(PON_SYSFS "omci_broadcast", broadcast, sizeof(broadcast));
 			secure_zero(broadcast, sizeof(broadcast));
 		}
+		refresh_optical_power(agent);
 		length = rtl9617c_omci_dispatch_apply(agent, input, (size_t)rx_length,
 			output, sizeof(output), &backend_result, apply_paths, &business);
 		mib_committed = rtl9617c_omci_take_mib_commit(agent);
