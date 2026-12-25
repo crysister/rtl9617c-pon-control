@@ -396,6 +396,7 @@ static int publish_status(const char *path, const struct pon_oam_session *sessio
 		"\"auth_state\":\"%s\",\"auth_failure\":%u,\"last_auth_failure\":%u,"
 		"\"last_auth_failure_ms\":%llu,\"auth_challenges\":%u,"
 		"\"auth_results\":%u,\"auth_successes\":%u,\"auth_failures\":%u,"
+		"\"auth_recoveries\":%u,"
 		"\"last_auth_result_ms\":%llu,\"auth_succeeded\":%s,\"auth_success_ms\":%llu,"
 		"\"auth_source\":\"%s\",\"auth_mode\":\"%s\",\"auth_set_attributes\":%u,\"auth_result_seen\":%s,"
 		"\"auth_duration_ms\":%llu,\"auth_succ_time\":%llu,"
@@ -416,7 +417,8 @@ static int publish_status(const char *path, const struct pon_oam_session *sessio
 		session->auth_failure, session->last_auth_failure,
 		(unsigned long long)session->last_auth_failure_ms,
 		session->auth_challenges, session->auth_results,
-		session->auth_successes, session->auth_failures, (unsigned long long)auth_result_ms,
+		session->auth_successes, session->auth_failures, session->auth_recoveries,
+		(unsigned long long)auth_result_ms,
 		session->auth_succeeded ? "true" : "false",
 		(unsigned long long)session->auth_success_ms, auth_source,
 		pon_oam_auth_mode(session, loid_configured),
@@ -436,6 +438,26 @@ static int publish_status(const char *path, const struct pon_oam_session *sessio
 		return ret;
 	}
 	return 0;
+}
+
+static void apply_link_transition(struct pon_oam_session *session, struct pon_backend *backend,
+				  const char *mode, unsigned int llid,
+				  bool now_online, uint64_t epoch, uint64_t now,
+				  bool *online, uint64_t *line_epoch,
+				  uint64_t *auth_result_ms, bool *session_valid,
+				  uint64_t *last_received, uint64_t *next_information)
+{
+	pon_oam_reset(session);
+	*auth_result_ms = 0;
+	*session_valid = false;
+	*last_received = 0;
+	*online = now_online;
+	*line_epoch = epoch;
+	backend->epoch = epoch;
+	*next_information = now;
+	syslog(LOG_INFO, "LLID%u MPCP registered=%u generation=%u",
+	       llid, *online, session->generation);
+	pon_event_append(mode, "registration", *online ? "online" : "offline");
 }
 
 int main(int argc, char **argv)
@@ -587,16 +609,10 @@ int main(int argc, char **argv)
 			last_received = now;
 		was_holdover = holdover;
 		if (now_online != online || epoch != line_epoch) {
-			pon_oam_reset(&session);
-			auth_result_ms = 0;
-			session_valid = false;
-			last_received = 0;
-			online = now_online;
-			line_epoch = epoch;
-			backend.epoch = epoch;
-			next_information = now;
-			syslog(LOG_INFO, "LLID%u MPCP registered=%u generation=%u", llid, online, session.generation);
-			pon_event_append(mode, "registration", online ? "online" : "offline");
+			apply_link_transition(&session, &backend, mode, llid,
+					      now_online, epoch, now,
+					      &online, &line_epoch, &auth_result_ms,
+					      &session_valid, &last_received, &next_information);
 		}
 		if (online && !holdover && session_valid && now - last_received >= PON_OAM_PEER_TIMEOUT_MS) {
 			pon_oam_reset(&session);
@@ -607,6 +623,8 @@ int main(int argc, char **argv)
 		}
 		if (online && now >= next_information) {
 			size_t size = pon_oam_information(&session, &identity, output);
+			bool list_before = session.extension_list_answered;
+			bool echo_before = session.extension_echo_answered;
 			int sent;
 
 			if (pon_oam_debug)
@@ -614,15 +632,45 @@ int main(int argc, char **argv)
 			sent = nl_fd >= 0 ? netlink_oam_send(nl_fd, llid, output, size) : -1;
 
 			if (sent == 0 ||
-			    (nl_fd < 0 && send(fd, output, size, 0) == (ssize_t)size))
+			    (nl_fd < 0 && send(fd, output, size, 0) == (ssize_t)size)) {
 				pon_oam_information_sent(&session, output);
-			else
+				if (!list_before && session.extension_list_answered)
+					pon_event_append(mode, "ctc_list_answered", "capability list sent once");
+				if (!echo_before && session.extension_echo_answered) {
+					char detail[PON_OAM_DETAIL_BYTES];
+
+					snprintf(detail, sizeof(detail), "version=0x%02x",
+						 (unsigned int)session.extension_version);
+					pon_event_append(mode, "ctc_echo_answered", detail);
+				}
+			} else {
 				send_errors++;
+			}
 			next_information = now + PON_OAM_INFORMATION_INTERVAL_MS;
 		}
 		if (online && pon_oam_poll_mac_auth(&session, &identity, now)) {
 			pon_event_append(mode, "auth_state", auth_name(session.auth));
 			next_status = 0;
+		}
+		if (online && !holdover) {
+			int recovery = pon_oam_poll_loid_recovery(&session, &identity, now);
+
+			if (recovery > 0) {
+				char detail[PON_OAM_DETAIL_BYTES];
+
+				snprintf(detail, sizeof(detail), "attempt=%d/%u",
+					 recovery, PON_OAM_LOID_AUTH_STALL_MAX_RETRIES);
+				syslog(LOG_NOTICE,
+				       "LLID%u LOID auth stalled without verdict; requesting MPCP re-registration (%s)",
+				       llid, detail);
+				pon_event_append(mode, "auth_recovery", detail);
+				next_status = 0;
+			} else if (recovery < 0 && recovery != -ENOENT &&
+				   recovery != -EOPNOTSUPP) {
+				syslog(LOG_WARNING,
+				       "LLID%u LOID auth recovery deregister failed: %s",
+				       llid, strerror(-recovery));
+			}
 		}
 		if (now >= next_status) {
 			ret = publish_status(state_path, &session, llid, link_error, online, send_errors,
@@ -643,21 +691,39 @@ int main(int argc, char **argv)
 		}
 		if (ret && FD_ISSET(fd, &readable)) {
 			ssize_t size = recv(fd, input, sizeof(input), MSG_DONTWAIT);
-			unsigned int results_before = session.auth_results;
-			bool peer_before = session.have_peer;
-			bool list_before = session.extension_list_answered;
-			bool echo_before = session.extension_echo_answered;
-			bool provisioning_before = session.provisioning_seen;
-			uint16_t peer_flags_before = session.peer_flags;
-			enum pon_oam_auth auth_before = session.auth;
+			unsigned int results_before;
+			bool peer_before;
+			bool provisioning_before;
+			uint16_t peer_flags_before;
+			enum pon_oam_auth auth_before;
 			char detail[PON_OAM_DETAIL_BYTES];
 
 			if (size < 0) {
 				receive_errors++;
 				continue;
 			}
-			if (!online)
-				continue;
+			if (!online) {
+				/* Refresh MPCP state immediately on frame arrival so the
+				 * OLT's first Information PDU is not dropped while waiting
+				 * for the next 200 ms poll cycle. */
+				bool fresh_online = false, fresh_holdover = false;
+				uint64_t fresh_epoch = 0;
+
+				if (registered(mpcp, llid, &fresh_online, &fresh_epoch,
+					       &fresh_holdover) || !fresh_online)
+					continue;
+				was_holdover = fresh_holdover;
+				apply_link_transition(&session, &backend, mode, llid,
+						      true, fresh_epoch, boot_ms(),
+						      &online, &line_epoch, &auth_result_ms,
+						      &session_valid, &last_received,
+						      &next_information);
+			}
+			results_before = session.auth_results;
+			peer_before = session.have_peer;
+			provisioning_before = session.provisioning_seen;
+			peer_flags_before = session.peer_flags;
+			auth_before = session.auth;
 			if (pon_oam_debug && size >= 18)
 				syslog(LOG_INFO, "OAM rx size=%zd code=%02x flags=%02x%02x",
 					size, input[17], input[15], input[16]);
@@ -681,13 +747,6 @@ int main(int argc, char **argv)
 				snprintf(detail, sizeof(detail), "flags=0x%04x",
 					 (unsigned int)session.peer_flags);
 				pon_event_append(mode, "information_flags", detail);
-			}
-			if (!list_before && session.extension_list_answered)
-				pon_event_append(mode, "ctc_list_answered", "capability list sent once");
-			if (!echo_before && session.extension_echo_answered) {
-				snprintf(detail, sizeof(detail), "version=0x%02x",
-					 (unsigned int)session.extension_version);
-				pon_event_append(mode, "ctc_echo_answered", detail);
 			}
 			if (auth_before != session.auth) {
 				if (session.auth == PON_AUTH_REJECTED) {

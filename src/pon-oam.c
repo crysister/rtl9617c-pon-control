@@ -83,6 +83,8 @@ void pon_oam_reset(struct pon_oam_session *session)
 	session->extension_negotiated = false;
 	session->last_information_ms = 0;
 	session->discovery_stable_boot_ms = 0;
+	session->auth_challenge_boot_ms = 0;
+	session->auth_stall_triggered = false;
 	session->extension_version = PON_OAM_CTC_EXT_VERSION_DEFAULT;
 	memset(session->key, 0, sizeof(session->key));
 	session->key_length = 0;
@@ -424,6 +426,8 @@ static void auth_accept(struct pon_oam_session *session, enum pon_oam_auth_sourc
 	session->auth_success_boot_ms = oam_boot_ms();
 	session->auth_success_ms = oam_ms();
 	session->auth_successes++;
+	session->auth_stall_retries = 0;
+	session->auth_stall_triggered = false;
 }
 
 const char *pon_oam_auth_mode(const struct pon_oam_session *session, bool loid_configured)
@@ -467,6 +471,58 @@ bool pon_oam_poll_mac_auth(struct pon_oam_session *session,
 		return false;
 	auth_accept(session, PON_AUTH_SOURCE_MAC_DISCOVERY);
 	return true;
+}
+
+/* Bounded protocol-level recovery when an OLT stalls indefinitely after
+ * issuing a LOID Auth Challenge (05 01) and receiving our reply (05 02)
+ * while keeping 1 Hz IEEE Information keepalives alive.
+ *
+ * Returns:
+ *   0   nothing to do
+ *   >0  single-LLID MPCP re-registration requested (attempt 1..MAX_RETRIES)
+ *   <0  backend deregister failed (-errno)
+ */
+int pon_oam_poll_loid_recovery(struct pon_oam_session *session,
+			       const struct pon_oam_identity *identity,
+			       uint64_t now_boot_ms)
+{
+	uint64_t threshold_ms;
+	int ret;
+
+	if (!session || !identity || !identity->deregister_llid)
+		return 0;
+	if (!identity->loid_configured)
+		return 0;
+	if (session->auth != PON_AUTH_CHALLENGE ||
+	    session->auth_result_seen || session->auth_succeeded)
+		return 0;
+	if (session->auth_stall_triggered ||
+	    session->auth_stall_retries >= PON_OAM_LOID_AUTH_STALL_MAX_RETRIES)
+		return 0;
+	if (!pon_oam_discovery_complete(session) ||
+	    (!session->extension_negotiated && !session->extension_selected))
+		return 0;
+	if (!session->auth_challenge_boot_ms ||
+	    now_boot_ms < session->auth_challenge_boot_ms)
+		return 0;
+	/* First recovery after 10 s; second backs off to 30 s, then stops. */
+	threshold_ms = (uint64_t)PON_OAM_LOID_AUTH_STALL_BASE_MS *
+		(1U + 2U * session->auth_stall_retries);
+	if (now_boot_ms - session->auth_challenge_boot_ms < threshold_ms)
+		return 0;
+
+	session->auth_stall_triggered = true;
+	ret = identity->deregister_llid(identity->backend_context);
+	if (ret == -ENOENT || ret == -EOPNOTSUPP) {
+		/* Older kernel without per-LLID epon_deregister: disable quietly. */
+		session->auth_stall_retries = PON_OAM_LOID_AUTH_STALL_MAX_RETRIES;
+		return ret;
+	}
+	if (ret < 0)
+		return ret;
+	session->auth_stall_retries++;
+	session->auth_recoveries++;
+	return (int)session->auth_stall_retries;
 }
 
 static void auth_set_progress(struct pon_oam_session *session, uint8_t branch)
@@ -517,6 +573,8 @@ static int receive_auth(struct pon_oam_session *session, const struct pon_oam_id
 
 		session->auth_result_seen = true;
 		session->auth_set_attributes = 0;
+		session->auth_stall_retries = 0;
+		session->auth_stall_triggered = false;
 		if (was_provisional) {
 			session->auth_failure = 0;
 			session->last_auth_failure = 0;
@@ -542,6 +600,8 @@ static int receive_auth(struct pon_oam_session *session, const struct pon_oam_id
 		session->auth_result_seen = true;
 		session->auth_source = PON_AUTH_SOURCE_CTC_RESULT;
 		session->auth_set_attributes = 0;
+		session->auth_stall_retries = 0;
+		session->auth_stall_triggered = false;
 		session->auth = PON_AUTH_REJECTED;
 		session->auth_succeeded = false;
 		session->auth_success_ms = 0;
@@ -578,6 +638,11 @@ static int receive_auth(struct pon_oam_session *session, const struct pon_oam_id
 		if (!session->auth_succeeded) {
 			session->auth = PON_AUTH_CHALLENGE;
 			session->auth_failure = 0;
+			if (!session->auth_challenge_boot_ms) {
+				uint64_t boot = oam_boot_ms();
+
+				session->auth_challenge_boot_ms = boot ? boot : 1;
+			}
 		}
 	}
 	session->auth_challenges++;

@@ -7,6 +7,7 @@
  * disables progress; challenge is activity, not a result state.
  */
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -829,6 +830,149 @@ static void test_onu_sn_versions_and_ctc_dba(void)
 	assert(session.dba_sets == 2 && session.dba_report[0] == 0x05);
 }
 
+struct mock_deregister_ctx {
+	unsigned int calls;
+	int next_result;
+};
+
+static int mock_deregister_llid(void *context)
+{
+	struct mock_deregister_ctx *ctx = context;
+
+	ctx->calls++;
+	return ctx->next_result;
+}
+
+static void test_loid_auth_stall_recovery(void)
+{
+	struct mock_deregister_ctx ctx = {};
+	struct pon_oam_identity mac_id = {
+		.mac = {2, 1, 2, 3, 4, 5},
+		.loid_configured = false,
+		.backend_context = &ctx,
+		.deregister_llid = mock_deregister_llid,
+	};
+	struct pon_oam_identity loid_id = {
+		.mac = {2, 1, 2, 3, 4, 5},
+		.loid = "user123",
+		.password = "pass",
+		.loid_configured = true,
+		.backend_context = &ctx,
+		.deregister_llid = mock_deregister_llid,
+	};
+	struct pon_oam_session session;
+	uint8_t data[PON_OAM_FRAME_MAX], output[PON_OAM_FRAME_MAX];
+	uint64_t t0;
+	size_t length;
+
+	/* 1) Pure MAC-auth line (no LOID configured): probing 05 01 never triggers deregister. */
+	reset_session(&session);
+	establish_stable_discovery(&session, &mac_id);
+	frame(data, PON_OAM_CTC_TYPE_AUTH);
+	data[22] = PON_OAM_CTC_AUTH_CHALLENGE;
+	data[23] = 0; data[24] = 1; data[25] = 1;
+	assert(pon_oam_receive(&session, &mac_id, data, 60, output) == 63);
+	t0 = session.auth_challenge_boot_ms;
+	assert(t0 > 0);
+	assert(pon_oam_poll_loid_recovery(&session, &mac_id, t0 + 120000) == 0);
+	assert(ctx.calls == 0 && session.auth_recoveries == 0);
+
+	/* 2) Configured LOID stalled in challenge: wait 10 s, trigger once per epoch,
+	 *    back off to 30 s on attempt 2, then cap at MAX_RETRIES (2). */
+	reset_session(&session);
+	establish_stable_discovery(&session, &loid_id);
+	assert(pon_oam_receive(&session, &loid_id, data, 60, output) == 63);
+	t0 = session.auth_challenge_boot_ms;
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id,
+					  t0 + PON_OAM_LOID_AUTH_STALL_BASE_MS - 1) == 0);
+	assert(ctx.calls == 0);
+
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id,
+					  t0 + PON_OAM_LOID_AUTH_STALL_BASE_MS) == 1);
+	assert(ctx.calls == 1 && session.auth_recoveries == 1 && session.auth_stall_retries == 1);
+	/* Same registration epoch must not re-fire while waiting for kernel offline. */
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id, t0 + 60000) == 0);
+	assert(ctx.calls == 1);
+
+	/* Simulate MPCP offline + re-register (pon_oam_reset preserves retry count). */
+	pon_oam_reset(&session);
+	pon_oam_reset(&session);
+	assert(session.auth_stall_retries == 1 && session.auth_recoveries == 1);
+	establish_stable_discovery(&session, &loid_id);
+	assert(pon_oam_receive(&session, &loid_id, data, 60, output) == 63);
+	t0 = session.auth_challenge_boot_ms;
+	/* Attempt 2 backs off to 3 * BASE_MS (30 s). */
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id,
+					  t0 + PON_OAM_LOID_AUTH_STALL_BASE_MS) == 0);
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id,
+					  t0 + 3 * PON_OAM_LOID_AUTH_STALL_BASE_MS - 1) == 0);
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id,
+					  t0 + 3 * PON_OAM_LOID_AUTH_STALL_BASE_MS) == 2);
+	assert(ctx.calls == 2 && session.auth_recoveries == 2 && session.auth_stall_retries == 2);
+
+	/* Attempt 3 is blocked by retry cap even after 2 minutes. */
+	pon_oam_reset(&session);
+	establish_stable_discovery(&session, &loid_id);
+	assert(pon_oam_receive(&session, &loid_id, data, 60, output) == 63);
+	t0 = session.auth_challenge_boot_ms;
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id, t0 + 120000) == 0);
+	assert(ctx.calls == 2);
+
+	/* 3) Explicit Auth Accept (05 03) resets retry budget for future long-LOS recovery. */
+	assert(send_result(&session, PON_OAM_CTC_AUTH_ACCEPT, 0, 0) == PON_OAM_HANDLED);
+	assert(session.auth_stall_retries == 0);
+	pon_oam_reset(&session);
+	establish_stable_discovery(&session, &loid_id);
+	assert(pon_oam_receive(&session, &loid_id, data, 60, output) == 63);
+	t0 = session.auth_challenge_boot_ms;
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id,
+					  t0 + PON_OAM_LOID_AUTH_STALL_BASE_MS) == 1);
+	assert(ctx.calls == 3 && session.auth_recoveries == 3);
+
+	/* 4) MAC-auth OLT pushing 3 CTC SETs completes auth even if a stale LOID is set,
+	 *    so recovery never triggers. */
+	reset_session(&session);
+	establish_stable_discovery(&session, &loid_id);
+	assert(pon_oam_receive(&session, &loid_id, data, 60, output) == 63);
+	t0 = session.auth_challenge_boot_ms;
+	frame(data, PON_OAM_CTC_TYPE_SET);
+	length = attribute(data, 22, 7, 0x1234);
+	length = attribute(data, length, 9, 0x1234);
+	length = attribute(data, length, 0xc7, 0x1234);
+	assert(pon_oam_receive(&session, &loid_id, data, length, output) > PON_OAM_HANDLED);
+	assert(session.auth == PON_AUTH_ACCEPTED && session.auth_succeeded);
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id, t0 + 60000) == 0);
+	assert(ctx.calls == 3);
+
+	/* 5) Explicit Auth Reject (05 04) suppresses recovery and resets retry counter. */
+	reset_session(&session);
+	establish_stable_discovery(&session, &loid_id);
+	frame(data, PON_OAM_CTC_TYPE_AUTH);
+	data[22] = PON_OAM_CTC_AUTH_CHALLENGE;
+	data[23] = 0; data[24] = 1; data[25] = 1;
+	assert(pon_oam_receive(&session, &loid_id, data, 60, output) == 63);
+	t0 = session.auth_challenge_boot_ms;
+	assert(send_result(&session, PON_OAM_CTC_AUTH_REJECT, 1, 1) == PON_OAM_HANDLED);
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id, t0 + 60000) == 0);
+	assert(ctx.calls == 3 && session.auth_stall_retries == 0);
+
+	/* 6) Older kernel returning -ENOENT disables recovery cleanly without spamming. */
+	ctx.next_result = -ENOENT;
+	reset_session(&session);
+	establish_stable_discovery(&session, &loid_id);
+	assert(pon_oam_receive(&session, &loid_id, data, 60, output) == 63);
+	t0 = session.auth_challenge_boot_ms;
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id,
+					  t0 + PON_OAM_LOID_AUTH_STALL_BASE_MS) == -ENOENT);
+	assert(ctx.calls == 4 && session.auth_recoveries == 0);
+	pon_oam_reset(&session);
+	establish_stable_discovery(&session, &loid_id);
+	assert(pon_oam_receive(&session, &loid_id, data, 60, output) == 63);
+	t0 = session.auth_challenge_boot_ms;
+	assert(pon_oam_poll_loid_recovery(&session, &loid_id, t0 + 120000) == 0);
+	assert(ctx.calls == 4);
+}
+
 int main(void)
 {
 	test_three_set_progress();
@@ -843,6 +987,7 @@ int main(void)
 	test_initial_eval_revision_and_ctc_extensions();
 	test_mac_discovery_grace_and_loid_guards();
 	test_onu_sn_versions_and_ctc_dba();
-	puts("PASS: OEM SET progress/result gates, MAC grace fallback, LOID guards, ONU SN 0x30/0xc4/0xc5, CTC 0x0A DBA");
+	test_loid_auth_stall_recovery();
+	puts("PASS: OEM SET progress/result gates, MAC grace fallback, LOID guards, ONU SN 0x30/0xc4/0xc5, CTC 0x0A DBA, LOID stall recovery");
 	return 0;
 }

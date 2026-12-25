@@ -228,6 +228,82 @@ static void check_port_vlan_get_set(void)
 		assert(len == 60 && output[21] == 4);
 		assert(!memcmp(output + 22, "\xc7\x80\x24\x80\x00", 5));
 	}
+
+	/* Unimplemented CTC SET leaves return fake SETOK (0x80), matching stock
+	 * Realtek eponoamd, while invalid parameters on implemented leaves still
+	 * return 0x86 and non-CTC branches return 0x87. */
+	{
+		static const uint8_t set_unknown_ctc[] = {
+			0x11, 0x11, 0x11, 3,
+			0xc7, 0x12, 0x34, 0x02, 0xaa, 0xbb, 0x00
+		};
+		static const uint8_t set_bad_fec[] = {
+			0x11, 0x11, 0x11, 3,
+			0x07, 0x01, 0x3a, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00
+		};
+		static const uint8_t set_bad_fastleave[] = {
+			0x11, 0x11, 0x11, 3,
+			0xc9, 0x00, 0x48, 0x01, 0x01, 0x00
+		};
+		static const uint8_t set_non_ctc_branch[] = {
+			0x11, 0x11, 0x11, 3,
+			0x55, 0x00, 0x01, 0x01, 0x01, 0x00
+		};
+
+		init_ctc_frame(input, set_unknown_ctc, sizeof(set_unknown_ctc));
+		len = pon_oam_receive(&session, &identity, input, 60, output);
+		assert(len == 60 && output[21] == 4);
+		assert(!memcmp(output + 22, "\xc7\x12\x34\x80\x00", 5));
+
+		init_ctc_frame(input, set_bad_fec, sizeof(set_bad_fec));
+		len = pon_oam_receive(&session, &identity, input, 60, output);
+		assert(len == 60 && output[21] == 4);
+		assert(!memcmp(output + 22, "\x07\x01\x3a\x86\x00", 5));
+
+		init_ctc_frame(input, set_bad_fastleave, sizeof(set_bad_fastleave));
+		len = pon_oam_receive(&session, &identity, input, 60, output);
+		assert(len == 60 && output[21] == 4);
+		assert(!memcmp(output + 22, "\xc9\x00\x48\x86\x00", 5));
+
+		init_ctc_frame(input, set_non_ctc_branch, sizeof(set_non_ctc_branch));
+		len = pon_oam_receive(&session, &identity, input, 60, output);
+		assert(len == 60 && output[21] == 4);
+		assert(!memcmp(output + 22, "\x55\x00\x01\x87\x00", 5));
+	}
+}
+
+static void check_deregister_backend(void)
+{
+	char tmpl[] = "/tmp/pon-dereg-XXXXXX";
+	char *dir = mkdtemp(tmpl);
+	char path[544];
+	struct pon_oam_identity identity = { .mac = {2, 1, 2, 3, 4, 5} };
+	struct pon_backend backend = { .llid = 3, .epoch = UINT64_C(0x0102030405060708) };
+	uint8_t raw[9] = {};
+	FILE *f;
+
+	assert(dir != NULL);
+	snprintf(backend.device, sizeof(backend.device), "%s", dir);
+	pon_backend_bind(&identity, &backend);
+	assert(identity.deregister_llid != NULL);
+
+	/* Missing sysfs node (older kernel) returns -ENOENT. */
+	assert(identity.deregister_llid(identity.backend_context) == -ENOENT);
+
+	/* Existing node receives 9-byte (llid, be64(epoch)) payload. */
+	snprintf(path, sizeof(path), "%s/epon_deregister", dir);
+	f = fopen(path, "wb");
+	assert(f != NULL);
+	fclose(f);
+	assert(identity.deregister_llid(identity.backend_context) == 0);
+	f = fopen(path, "rb");
+	assert(f != NULL);
+	assert(fread(raw, 1, sizeof(raw), f) == sizeof(raw));
+	fclose(f);
+	assert(!memcmp(raw, "\x03\x01\x02\x03\x04\x05\x06\x07\x08", sizeof(raw)));
+
+	unlink(path);
+	rmdir(dir);
 }
 
 static int send_ctc_get(const uint8_t *payload, size_t payload_size, uint8_t *output)
@@ -349,6 +425,7 @@ int main(void)
 	unlink(path);
 	rmdir(dir);
 	check_port_vlan_get_set();
+	check_deregister_backend();
 	check_port_mapping(4);
 	check_port_capabilities(4);
 	check_port_mapping(2);

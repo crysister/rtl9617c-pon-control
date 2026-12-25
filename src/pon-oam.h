@@ -28,6 +28,11 @@ extern bool pon_oam_debug;
 #define PON_OAM_CTC_DBA_SET_RESP 3
 #define PON_OAM_CTC_DBA_MAX_SETS 3
 #define PON_OAM_MAC_AUTH_SETTLE_MS 5000
+/* Bounded recovery when a LOID-authenticated OLT stops progressing after
+ * issuing an Auth Challenge (05 01) and receiving our reply (05 02) while
+ * keeping 1 Hz IEEE Information keepalives alive. */
+#define PON_OAM_LOID_AUTH_STALL_BASE_MS 10000
+#define PON_OAM_LOID_AUTH_STALL_MAX_RETRIES 2
 #define PON_OAM_CTC_AUTH_CHALLENGE 1
 #define PON_OAM_CTC_AUTH_ACCEPT 3
 #define PON_OAM_CTC_AUTH_REJECT 4
@@ -88,6 +93,7 @@ struct pon_oam_identity {
 	uint8_t (*set_parameter)(void *context, const struct pon_oam_request *request,
 		const uint8_t *value, size_t size);
 	int (*churning_key)(void *context, uint8_t index, uint8_t key[9], size_t length);
+	int (*deregister_llid)(void *context);
 };
 
 enum pon_oam_auth {
@@ -128,6 +134,10 @@ struct pon_oam_session {
 	bool extension_negotiated;
 	uint64_t last_information_ms;
 	uint64_t discovery_stable_boot_ms;
+	uint64_t auth_challenge_boot_ms;
+	bool auth_stall_triggered;
+	unsigned int auth_stall_retries;
+	unsigned int auth_recoveries;
 	/* Stock ctc_oam.c also accepts three eligible SET attributes while
 	 * no explicit verdict is present (FUN_00419338 @0x41968c).
 	 * Keep that local decision distinct from a type-5 OLT result. */
@@ -168,6 +178,8 @@ uint64_t pon_oam_auth_duration_ms(const struct pon_oam_session *session, uint64_
 const char *pon_oam_auth_mode(const struct pon_oam_session *session, bool loid_configured);
 bool pon_oam_poll_mac_auth(struct pon_oam_session *session, const struct pon_oam_identity *identity,
 			   uint64_t now_boot_ms);
+int pon_oam_poll_loid_recovery(struct pon_oam_session *session, const struct pon_oam_identity *identity,
+			       uint64_t now_boot_ms);
 size_t pon_oam_information(struct pon_oam_session *session, const struct pon_oam_identity *identity,
 			   uint8_t output[PON_OAM_FRAME_MAX]);
 void pon_oam_information_sent(struct pon_oam_session *session, const uint8_t *frame);

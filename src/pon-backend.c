@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* CTC parameters backed by native device state. */
 #include <errno.h>
+#include <fcntl.h>
 #include <arpa/inet.h>
 #include <linux/ethtool.h>
 #include <linux/sockios.h>
@@ -10,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/random.h>
+#include <syslog.h>
 #include <unistd.h>
 #include "pon-backend.h"
 
@@ -502,37 +504,63 @@ static uint8_t parameter_set(void *context, const struct pon_oam_request *reques
 	}
 	if (branch == 0xc7 && leaf == 0x21)
 		return vlan_set(backend, request, value, size);
-	if (branch == 0xc7 && (leaf == 0x41 || leaf == 0x42 || leaf == 0x43 || leaf == 0x45))
-		return 0x80; /* Multicast VLAN/switch rules are accepted by the HGU. */
-	if (branch == 0xc7 && leaf == 0x8024)
-		return 0x80; /* Carrier/vendor extended ONU provisioning attribute. */
-	if (branch == 0xc7 && (leaf == 0x12 || leaf == 0x13 || leaf == 0x16) && size == 1)
-		return 0x80; /* Ethernet pause / policer / downstream rate limit. */
-	if (branch == 0xc7 && (leaf == 0x17 || leaf == 0x18) && size == 4)
-		return 0x80; /* PortLoopDetect / PortDisableLooped. */
-	if (branch == 0xc7 && leaf == 0x19 && size >= 4)
-		return 0x80; /* PortLoopParameterConfig. */
-	if (branch == 0xc7 && leaf == 0xa4 && size == 4)
-		return 0x80; /* MAC aging time. */
-	if (branch == 0x09 && (leaf == 0x05 || leaf == 0x0c) && size == 4)
-		return 0x80; /* PHY / auto-negotiation admin control. */
 	if (branch == 0xc9 && leaf == 0x48)
 		return size == 4 ? 0x80 : 0x86; /* acFastLeaveAdminControl. */
-	if (branch != 7 || leaf != 0x13a)
-		return 0x87;
-	if (size != 4 || value[0] || value[1] || value[2] || (value[3] != 2 && value[3] != 3))
-		return 0x86;
-	if (fec_read(backend) < 0)
-		return 0x87;
-	snprintf(path, sizeof(path), "%s/fec", backend->device);
-	file = fopen(path, "w");
-	if (!file)
-		return 0x87;
-	ret = fprintf(file, "%u\n", value[3] == 2);
-	if (fclose(file) || ret < 0)
-		return 0x87;
-	/* The response is successful only after the live kernel reads back the mode. */
-	return fec_read(backend) == (value[3] == 2) ? 0x80 : 0x87;
+	if (branch == 7 && leaf == 0x13a) {
+		if (size != 4 || value[0] || value[1] || value[2] || (value[3] != 2 && value[3] != 3))
+			return 0x86;
+		if (fec_read(backend) < 0)
+			return 0x87;
+		snprintf(path, sizeof(path), "%s/fec", backend->device);
+		file = fopen(path, "w");
+		if (!file)
+			return 0x87;
+		ret = fprintf(file, "%u\n", value[3] == 2);
+		if (fclose(file) || ret < 0)
+			return 0x87;
+		/* The response is successful only after the live kernel reads back the mode. */
+		return fec_read(backend) == (value[3] == 2) ? 0x80 : 0x87;
+	}
+	/* Match stock Realtek eponoamd (ctc_oam.c 0x418890): acknowledge
+	 * unimplemented CTC provisioning attributes with fake SETOK (0x80)
+	 * rather than 0x87 (VarNoResource), preventing OLT state stalls on
+	 * carrier-specific pre-auth or post-auth SET attributes. */
+	if (branch == 0x07 || branch == 0x09 || branch == 0xc7 || branch == 0xc9) {
+		if (pon_oam_debug)
+			syslog(LOG_INFO, "CTC set branch=%02x leaf=%04x size=%zu fake SETOK",
+			       branch, leaf, size);
+		return 0x80;
+	}
+	return 0x87;
+}
+
+static int deregister_llid(void *context)
+{
+	struct pon_backend *backend = context;
+	uint8_t raw[9];
+	char path[544];
+	int fd;
+	ssize_t written;
+
+	if (!backend || !backend->device[0])
+		return -EOPNOTSUPP;
+	raw[0] = (uint8_t)backend->llid;
+	for (unsigned int byte = 0; byte < 8; byte++)
+		raw[1 + byte] = (uint8_t)(backend->epoch >> (56 - byte * 8));
+	snprintf(path, sizeof(path), "%s/epon_deregister", backend->device);
+	fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	written = write(fd, raw, sizeof(raw));
+	if (written != (ssize_t)sizeof(raw)) {
+		int err = written < 0 ? -errno : -EIO;
+
+		close(fd);
+		return err;
+	}
+	if (close(fd))
+		return -errno;
+	return 0;
 }
 
 static int churning_key(void *context, uint8_t index, uint8_t key[9], size_t length)
@@ -601,4 +629,5 @@ void pon_backend_bind(struct pon_oam_identity *identity, struct pon_backend *bac
 	identity->get_parameter = parameter_get;
 	identity->set_parameter = parameter_set;
 	identity->churning_key = churning_key;
+	identity->deregister_llid = deregister_llid;
 }
