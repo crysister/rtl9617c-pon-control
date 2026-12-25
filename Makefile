@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtl9617c-pon-control
 PKG_VERSION:=0.11.0
-PKG_RELEASE:=21
+PKG_RELEASE:=22
 PKG_LICENSE:=GPL-2.0-or-later
 
 RTL9617C_CARGO?=$(firstword $(wildcard $(STAGING_DIR_HOSTPKG)/bin/cargo $(STAGING_DIR_HOST)/bin/cargo $(HOME)/.cargo/bin/cargo) $(shell command -v cargo 2>/dev/null))

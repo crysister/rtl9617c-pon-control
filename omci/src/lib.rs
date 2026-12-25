@@ -35,6 +35,8 @@ pub struct Agent {
     mib: Mib,
     mib_commit: bool,
     led_auth: u8,
+    last_auth: u8,
+    pending_loid_auth: Option<u8>,
     cache: VecDeque<(Vec<u8>, Response)>,
     notifications: VecDeque<Vec<u8>>,
 }
@@ -64,6 +66,8 @@ pub unsafe extern "C" fn rtl9617c_omci_new(identity: *const Identity) -> *mut Ag
         mib: Mib::from_identity(&identity),
         mib_commit: false,
         led_auth: 0,
+        last_auth: 0,
+        pending_loid_auth: None,
         cache: VecDeque::new(),
         notifications: VecDeque::new(),
     }))
@@ -80,6 +84,7 @@ pub unsafe extern "C" fn rtl9617c_omci_free(agent: *mut Agent) {
 pub unsafe extern "C" fn rtl9617c_omci_epoch(agent: *mut Agent) {
     let Some(agent) = agent.as_mut() else { return };
     agent.led_auth = 0;
+    agent.pending_loid_auth = None;
     agent.cache.clear();
     agent.notifications.clear();
     agent.mib.reset_security_session();
@@ -109,10 +114,32 @@ pub unsafe extern "C" fn rtl9617c_omci_led_auth(agent: *const Agent) -> u8 {
     agent.as_ref().map_or(0, |agent| agent.led_auth)
 }
 
-fn update_led_auth(agent: &mut Agent, request: &Request<'_>) {
+#[no_mangle]
+pub unsafe extern "C" fn rtl9617c_omci_last_auth(agent: *const Agent) -> u8 {
+    agent.as_ref().map_or(0, |agent| agent.last_auth)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rtl9617c_omci_take_loid_auth(agent: *mut Agent, status: *mut u8) -> bool {
+    let Some(agent) = agent.as_mut() else { return false };
+    let Some(status) = status.as_mut() else { return false };
+    let Some(code) = agent.pending_loid_auth.take() else { return false };
+    *status = code;
+    true
+}
+
+fn update_led_auth(agent: &mut Agent, request: &Request<'_>, has_service_paths: bool) {
     if request.action == protocol::ACTION_SET && request.class_id == schema::CLASS_CTC_LOID_AUTH
         && request.entity_id == 0 && request.attribute_mask & 0x1000 != 0 {
-        agent.led_auth = agent.mib.loid_auth_status();
+        let status = agent.mib.loid_auth_status();
+        agent.led_auth = status;
+        if status != 0 {
+            agent.last_auth = status;
+        }
+        agent.pending_loid_auth = Some(status);
+    } else if has_service_paths && agent.led_auth == 0 && agent.last_auth > 1 {
+        // Clear stale historical rejection once a later session provisions live GEM paths.
+        agent.last_auth = 0;
     }
 }
 
@@ -185,16 +212,17 @@ pub unsafe extern "C" fn rtl9617c_omci_dispatch(
             let mut candidate = agent.mib.clone();
             let response = candidate.dispatch(&request);
             if response.result() == Some(protocol::RESULT_SUCCESS) {
-                if candidate.update_queue_bindings(&request).is_err() || paths_bytes(&candidate).is_err() {
+                let Ok(paths) = candidate.update_queue_bindings(&request).and_then(|_| paths_bytes(&candidate)) else {
                     let response = Response::new(&request, protocol::RESULT_PROCESSING_ERROR);
                     return copy_output(response.as_bytes(), output, output_capacity);
-                }
+                };
                 if response.as_bytes().len() > output_capacity {
                     return -28;
                 }
+                let has_paths = paths.len() >= 12 && (paths[2] != 0 || paths[3] != 0);
                 agent.mib = candidate;
                 agent.mib_commit = true;
-                update_led_auth(agent, &request);
+                update_led_auth(agent, &request, has_paths);
             }
             response
         } else {
@@ -256,8 +284,12 @@ pub unsafe extern "C" fn rtl9617c_omci_dispatch_apply(
         return -28;
     }
     if response.result() == Some(protocol::RESULT_SUCCESS) {
+        let mut has_paths = false;
         *backend_result = match candidate.update_queue_bindings(&request).and_then(|_| paths_bytes(&candidate)) {
-            Ok(paths) => apply(context, paths.as_ptr(), paths.len()),
+            Ok(paths) => {
+                has_paths = paths.len() >= 12 && (paths[2] != 0 || paths[3] != 0);
+                apply(context, paths.as_ptr(), paths.len())
+            }
             Err(error) => error,
         };
         if *backend_result < 0 {
@@ -267,7 +299,7 @@ pub unsafe extern "C" fn rtl9617c_omci_dispatch_apply(
         // Commit the MIB, reply cache and notifications only after hardware accepts it.
         agent.mib = candidate;
         agent.mib_commit = true;
-        update_led_auth(agent, &request);
+        update_led_auth(agent, &request, has_paths);
     }
     // Dispatch against the committed MIB would execute the mutation twice.
     if request.action == protocol::ACTION_MIB_RESET {
@@ -941,6 +973,94 @@ mod tests {
         let nrc2 = unsafe { rtl9617c_omci_notification(agent, note.as_mut_ptr(), note.len()) };
         assert_eq!(nrc2, 44);
         assert_eq!(&note[14..17], &[0x05, 0x3f, 0x7a]);
+
+        unsafe { rtl9617c_omci_free(agent) };
+    }
+
+    #[test]
+    fn ctc_loid_auth_persists_last_rejection_across_epoch_and_clears_on_success() {
+        let identity = Identity {
+            serial: *b"ZTEG1234",
+            vendor: *b"ZTEG",
+            equipment: [0; 20],
+            hardware: [0; 14],
+            software: [0; 14],
+            loid: [0; 24],
+            password: [0; 12],
+            operator: *b"CTC\0",
+            psk: [0; 16],
+            has_psk: 0,
+            omcc_version: 0x86,
+            disable_enhanced_security: 0,
+        };
+        let agent = unsafe { rtl9617c_omci_new(&identity as *const Identity) };
+        assert!(!agent.is_null());
+
+        unsafe extern "C" fn ok_apply(_ctx: *mut std::ffi::c_void, _p: *const u8, _l: usize) -> i32 {
+            0
+        }
+
+        // OLT writes Class 65530 Attr 4 = 0x02 (LOID does not exist).
+        let mut set_loid = [0u8; protocol::BASELINE_LEN];
+        set_loid[0..2].copy_from_slice(&0xb685u16.to_be_bytes());
+        set_loid[2] = 0x48; // AR=1, ACTION_SET (0x08)
+        set_loid[3] = protocol::DEVICE_ID_BASELINE;
+        set_loid[4..6].copy_from_slice(&schema::CLASS_CTC_LOID_AUTH.to_be_bytes());
+        set_loid[8..10].copy_from_slice(&0x1000u16.to_be_bytes());
+        set_loid[10] = 0x02;
+        set_loid[42..44].copy_from_slice(&0x0028u16.to_be_bytes());
+
+        let mut out = [0u8; 64];
+        let mut backend_result = 0;
+        let rc = unsafe {
+            rtl9617c_omci_dispatch_apply(
+                agent,
+                set_loid.as_ptr(),
+                set_loid.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut backend_result,
+                Some(ok_apply),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 44);
+        assert_eq!(out[8], protocol::RESULT_SUCCESS);
+        assert_eq!(unsafe { rtl9617c_omci_led_auth(agent) }, 2);
+        assert_eq!(unsafe { rtl9617c_omci_last_auth(agent) }, 2);
+
+        let mut event_code = 0u8;
+        assert!(unsafe { rtl9617c_omci_take_loid_auth(agent, &mut event_code) });
+        assert_eq!(event_code, 2);
+        assert!(!unsafe { rtl9617c_omci_take_loid_auth(agent, &mut event_code) });
+
+        // OLT Deactivate_ONU-ID triggers a new session epoch: live led_auth and MIB Attr 4
+        // reset to 0, while last_auth preserves 0x02 for LuCI / diagnostics.
+        unsafe { rtl9617c_omci_epoch(agent) };
+        assert_eq!(unsafe { rtl9617c_omci_led_auth(agent) }, 0);
+        assert_eq!(unsafe { rtl9617c_omci_last_auth(agent) }, 2);
+        assert_eq!(unsafe { (*agent).mib.loid_auth_status() }, 0);
+
+        // Next session succeeds with Attr 4 = 0x01 (Authenticated).
+        set_loid[0..2].copy_from_slice(&0xb6b1u16.to_be_bytes());
+        set_loid[10] = 0x01;
+        let rc2 = unsafe {
+            rtl9617c_omci_dispatch_apply(
+                agent,
+                set_loid.as_ptr(),
+                set_loid.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut backend_result,
+                Some(ok_apply),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc2, 44);
+        assert_eq!(unsafe { rtl9617c_omci_led_auth(agent) }, 1);
+        assert_eq!(unsafe { rtl9617c_omci_last_auth(agent) }, 1);
+        assert!(unsafe { rtl9617c_omci_take_loid_auth(agent, &mut event_code) });
+        assert_eq!(event_code, 1);
 
         unsafe { rtl9617c_omci_free(agent) };
     }

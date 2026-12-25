@@ -1252,9 +1252,10 @@ impl Mib {
     }
 
     pub fn reset_security_session(&mut self) {
-        let key = (CLASS_ENHANCED_SECURITY_CONTROL, 0);
-        if let Some(initial) = self.autonomous_defaults.get(&key) {
-            self.entities.insert(key, initial.clone());
+        for key in [(CLASS_ENHANCED_SECURITY_CONTROL, 0), (CLASS_CTC_LOID_AUTH, 0)] {
+            if let Some(initial) = self.autonomous_defaults.get(&key) {
+                self.entities.insert(key, initial.clone());
+            }
         }
         self.pending_master_session_key = None;
         self.attribute_value_changes.clear();
@@ -1376,13 +1377,18 @@ impl Mib {
         if !self.entities.contains_key(&(request.class_id, request.entity_id)) {
             return self.entity_error(request);
         }
-        let Some(&test_type) = request.payload.first() else {
+        let Some(&first) = request.payload.first() else {
             return Response::new(request, RESULT_PARAMETER_ERROR);
         };
         /*
-         * Match Realtek OEM omci_app + mib_Anig.so (anig_test_handler) and ITU-T G.988 9.2.1:
-         * - Acknowledge immediately with Test Response (result = 0).
-         * - Queue an asynchronous Test Result (action 0x1b, same TCI/class/entity/encoding)
+         * Match Realtek OEM omci_app + mib_Anig.so (anig_test_handler) and ITU-T G.988
+         * 9.2.1 / A.2.18 / A.3.18:
+         * - General/OEM layout places test type (0x07 = self-test) in payload[0].
+         * - ITU-T G.988 A.2.18 / A.3.18 optical line supervision layout places a 2-byte
+         *   test configuration field in payload[0..2] and test type (bits 1..4 = 0x07)
+         *   in payload[2] (used by Huawei MA5800T).
+         * - Acknowledge immediately with Test Response (result = 0), and queue an
+         *   asynchronous Test Result (action 0x1b, same TCI/class/entity/encoding)
          *   carrying 15 bytes (five 3-byte TLVs) for self-test type 0x07:
          *     0x01: power feed voltage (20 mV = SFF voltage_raw / 200)
          *     0x03: received optical power (0.002 dBu = (dBm + 30) * 500, 2's complement)
@@ -1390,8 +1396,13 @@ impl Mib {
          *     0x09: laser bias current (2 uA = SFF bias_raw)
          *     0x0c: temperature (1/256 degC = SFF temperature_raw, 2's complement)
          */
+        let is_self_test = (first & 0x0f) == ANI_G_TEST_SELF
+            || request
+                .payload
+                .get(2)
+                .map_or(false, |&b| (b & 0x0f) == ANI_G_TEST_SELF);
         let mut payload = [0u8; ANI_G_TEST_RESULT_LEN];
-        if test_type == ANI_G_TEST_SELF {
+        if is_self_test {
             if let Some(diag) = self.transceiver {
                 let voltage = diag.voltage_raw / 200;
                 let rx_dbu = optical_power_test_dbu(diag.rx_power_raw);
@@ -3476,6 +3487,23 @@ mod tests {
         assert_eq!(wire.as_bytes()[0..8], [0xb4, 0xd6, 0x1b, 0x0a, 0x01, 0x07, 0x80, 0x01]);
         assert_eq!(&wire.as_bytes()[8..23], note.payload.as_slice());
         assert_eq!(wire.as_bytes()[42..44], [0x00, 0x28]);
+
+        // ITU-T G.988 A.3.18 optical line supervision Baseline layout (2-byte config 0x0000 +
+        // byte 11 self-test 0x07, as sent by Huawei MA5800T) produces the identical 5-TLV result.
+        let mut a318_payload = [0u8; 32];
+        a318_payload[2] = ANI_G_TEST_SELF;
+        let a318_req = Request {
+            tci: 0xb6ad,
+            attribute_mask: 0x0000,
+            payload: &a318_payload,
+            content: &a318_payload[2..],
+            ..test_req
+        };
+        assert_eq!(mib.dispatch(&a318_req).result(), Some(RESULT_SUCCESS));
+        let a318_notes = mib.take_test_results();
+        assert_eq!(a318_notes.len(), 1);
+        assert_eq!(a318_notes[0].tci, 0xb6ad);
+        assert_eq!(a318_notes[0].payload, note.payload);
 
         // Extended TEST produces an 11-byte response and a 25-byte Test Result (len = 0x000f).
         let ext_payload = [ANI_G_TEST_SELF];

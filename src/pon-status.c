@@ -420,6 +420,16 @@ static void print_summary(const char *mode, const char *mpcp, const char *mac,
 		print_json_number(omci, "omci_invalid");
 	else
 		fputs("null", stdout);
+	fputs(",\"omci_auth\":", stdout);
+	if (!epon)
+		print_json_number(omci, "auth");
+	else
+		fputs("null", stdout);
+	fputs(",\"omci_last_auth\":", stdout);
+	if (!epon)
+		print_json_number(omci, "last_auth");
+	else
+		fputs("null", stdout);
 	fputs(",\"omci_last_error\":", stdout);
 	if (!epon && json_string(omci, "last_error", value, sizeof(value)))
 		print_json_string(value);

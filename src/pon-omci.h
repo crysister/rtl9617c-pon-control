@@ -12,6 +12,8 @@ struct omci_identity {
 };
 struct omci_agent;
 uint8_t rtl9617c_omci_led_auth(const struct omci_agent *agent);
+uint8_t rtl9617c_omci_last_auth(const struct omci_agent *agent);
+bool rtl9617c_omci_take_loid_auth(struct omci_agent *agent, uint8_t *status);
 struct omci_agent *rtl9617c_omci_new(const struct omci_identity *identity);
 void rtl9617c_omci_free(struct omci_agent *agent);
 int rtl9617c_omci_dispatch(struct omci_agent *agent, const uint8_t *data, size_t length,

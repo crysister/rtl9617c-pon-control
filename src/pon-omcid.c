@@ -376,6 +376,24 @@ static bool omci_response_has_result(unsigned int type)
 	       type != PON_OMCI_TYPE_TEST_RESULT;
 }
 
+static const char *loid_auth_reason(uint8_t status)
+{
+	switch (status) {
+	case 0:
+		return "init";
+	case 1:
+		return "authenticated";
+	case 2:
+		return "loid_not_found";
+	case 3:
+		return "wrong_password";
+	case 4:
+		return "loid_conflict";
+	default:
+		return "failed";
+	}
+}
+
 static void log_omci_rx(const uint8_t *frame, size_t length, unsigned int type, unsigned int tid)
 {
 	unsigned int class_id = omci_class_id(frame, length);
@@ -388,8 +406,12 @@ static void log_omci_rx(const uint8_t *frame, size_t length, unsigned int type, 
 		syslog(LOG_INFO, "OMCI rx type=0x%02x tid=0x%04x class=%u inst=0x%04x mask=0x%04x len=%zu",
 		       type, tid, class_id, entity_id, mask, length);
 	} else if (type == PON_OMCI_TYPE_TEST && length > offset) {
+		unsigned int test = frame[offset];
+
+		if (class_id == PON_OMCI_CLASS_ANI_G && test == 0 && length >= offset + 3)
+			test = frame[offset + 2];
 		syslog(LOG_INFO, "OMCI rx type=0x%02x tid=0x%04x class=%u inst=0x%04x test=0x%02x len=%zu",
-		       type, tid, class_id, entity_id, (unsigned int)frame[offset], length);
+		       type, tid, class_id, entity_id, test, length);
 	} else {
 		syslog(LOG_INFO, "OMCI rx type=0x%02x tid=0x%04x class=%u inst=0x%04x len=%zu",
 		       type, tid, class_id, entity_id, length);
@@ -497,7 +519,8 @@ static unsigned long long omci_restarts(void)
 static void publish_status_json(const struct omci_agent *agent,
 	const struct omci_observation *observation, const char *starttime,
 	unsigned long long received, unsigned long long transmitted, unsigned long long invalid,
-	const struct omci_business *business, unsigned long long session, unsigned int auth)
+	const struct omci_business *business, unsigned long long session,
+	unsigned int auth, unsigned int last_auth)
 {
 	char activation[PON_OMCI_PATH_BYTES], mac[PON_OMCI_MAC_BYTES];
 	char olt_vendor[8] = "", olt_equipment[24] = "", olt_version[20] = "";
@@ -572,11 +595,11 @@ static void publish_status_json(const struct omci_agent *agent,
 	    fprintf(stream,
 		",\"mib_upload\":%llu,\"mib_upload_next\":%llu,\"avc\":%llu,"
 		"\"restarts\":%llu,\"paths\":%u,\"paths_error\":%d,"
-		"\"session\":%llu,\"auth\":%u,\"driver_state\":",
+		"\"session\":%llu,\"auth\":%u,\"last_auth\":%u,\"driver_state\":",
 		observation->mib_upload, observation->mib_upload_next, observation->avc,
 		observation->restarts,
 		business->length >= 12 ? business->applied[2] | (unsigned int)business->applied[3] << 8 : 0,
-		business->error, session, auth) < 0 ||
+		business->error, session, auth, last_auth) < 0 ||
 	    fputs_json_string(stream, state) < 0 ||
 	    fputs(",\"driver_activation\":", stream) == EOF ||
 	    fputs_json_string(stream, activation) < 0 ||
@@ -717,8 +740,8 @@ static int read_starttime(char output[32])
 
 static int publish_status(const char *path, const char *starttime,
 	unsigned long long received, unsigned long long transmitted, unsigned long long invalid,
-	const struct omci_business *business, unsigned long long session, unsigned int auth,
-	const struct omci_agent *agent)
+	const struct omci_business *business, unsigned long long session,
+	unsigned int auth, unsigned int last_auth, const struct omci_agent *agent)
 {
 	struct timespec now;
 	char temporary[512];
@@ -738,7 +761,7 @@ static int publish_status(const char *path, const char *starttime,
 	snprintf(temporary, sizeof(temporary), "%s.%ld", path, (long)getpid());
 	stream = open_private_temp(temporary);
 	if (!stream) return -errno;
-	if (fprintf(stream, "pid=%ld process_start=%s updated_ms=%llu rx=%llu tx=%llu invalid=%llu paths=%u error=%d session=%llu auth=%u olt=%d olt_vendor=%s olt_equipment=%s olt_version=%s vlans=%s multicast_vlans=%s igmp_vlans=%s\n",
+	if (fprintf(stream, "pid=%ld process_start=%s updated_ms=%llu rx=%llu tx=%llu invalid=%llu paths=%u error=%d session=%llu auth=%u olt=%d olt_vendor=%s olt_equipment=%s olt_version=%s vlans=%s multicast_vlans=%s igmp_vlans=%s last_auth=%u\n",
 	    (long)getpid(), starttime, (unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000,
 	    received, transmitted, invalid,
 	    business->length >= 12 ? business->applied[2] | (unsigned int)business->applied[3] << 8 : 0,
@@ -748,7 +771,8 @@ static int publish_status(const char *path, const char *starttime,
 	    olt_version[0] ? olt_version : "-",
 	    unicast_vlans[0] ? unicast_vlans : "-",
 	    multicast_vlans[0] ? multicast_vlans : "-",
-	    igmp_vlans[0] ? igmp_vlans : "-") < 0) error = errno;
+	    igmp_vlans[0] ? igmp_vlans : "-",
+	    last_auth) < 0) error = errno;
 	if (fclose(stream) && !error) error = errno;
 	if (!error && rename(temporary, path)) error = errno;
 	if (error) unlink(temporary);
@@ -882,10 +906,12 @@ int main(int argc, char **argv)
 			business.error = result ? result : length;
 		} else if (length >= 12) apply_paths(&business, paths, length);
 		result = publish_status(PON_OMCI_STATUS, starttime, received, transmitted, invalid,
-			&business, session, rtl9617c_omci_led_auth(agent), agent);
+			&business, session, rtl9617c_omci_led_auth(agent),
+			rtl9617c_omci_last_auth(agent), agent);
 		if (result) syslog(LOG_ERR, "OMCI status publish failed: %s", strerror(-result));
 		publish_status_json(agent, &observation, starttime, received, transmitted, invalid,
-			&business, session, rtl9617c_omci_led_auth(agent));
+			&business, session, rtl9617c_omci_led_auth(agent),
+			rtl9617c_omci_last_auth(agent));
 		result = poll(&pollfd, 1, PON_OMCI_POLL_MS);
 		if (result < 0) { if (errno == EINTR) continue; break; }
 		if (!result) continue;
@@ -937,6 +963,17 @@ int main(int argc, char **argv)
 		length = rtl9617c_omci_dispatch_apply(agent, input, (size_t)rx_length,
 			output, sizeof(output), &backend_result, apply_paths, &business);
 		mib_committed = rtl9617c_omci_take_mib_commit(agent);
+		uint8_t loid_auth = 0;
+		if (rtl9617c_omci_take_loid_auth(agent, &loid_auth)) {
+			const char *reason = loid_auth_reason(loid_auth);
+
+			syslog(loid_auth <= 1 ? LOG_NOTICE : LOG_WARNING,
+			       "OMCI LOID auth status=0x%02x (%s)",
+			       (unsigned int)loid_auth, reason);
+			snprintf(detail, sizeof(detail), "status=0x%02x reason=%s",
+				 (unsigned int)loid_auth, reason);
+			pon_event_append(mode, "omci_loid_auth", detail);
+		}
 		if (backend_result < 0) {
 			business.error = backend_result;
 			snprintf(observation.last_error, sizeof(observation.last_error),
